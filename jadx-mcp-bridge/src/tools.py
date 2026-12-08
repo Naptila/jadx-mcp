@@ -163,7 +163,18 @@ LIFECYCLE_TOOLS = (
             "List open, starting, and recently terminated JADX sessions, slot capacity, "
             "and runtime deadlines without exposing bearer tokens."
         ),
-        inputSchema=_object_schema({}),
+        inputSchema=_object_schema(
+            {
+                "clear_terminated": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Clear retained terminated_sessions diagnostic tombstones after "
+                        "returning or before listing [default: false]."
+                    ),
+                },
+            }
+        ),
     ),
     types.Tool(
         name="set_idle_ttl",

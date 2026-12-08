@@ -11,6 +11,9 @@ import me.naptila.jadxmcp.mcp.tools.ResourceSupport.LoadedResourceContent;
 import me.naptila.jadxmcp.mcp.util.ConditionalReadSupport;
 import me.naptila.jadxmcp.mcp.util.Hashing;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
+import me.naptila.jadxmcp.mcp.util.SourcePagingSupport;
+import me.naptila.jadxmcp.mcp.util.SourcePagingSupport.PageRequest;
+import me.naptila.jadxmcp.mcp.util.SourcePagingSupport.PageSlice;
 import me.naptila.jadxmcp.mcp.util.ToolArguments;
 import me.naptila.jadxmcp.mcp.util.ToolErrors;
 import org.w3c.dom.Document;
@@ -34,7 +37,14 @@ import java.util.Set;
  * application flags, exported components, and owner-scoped {@code <meta-data>} entries.
  */
 public final class GetManifestTool implements McpTool {
-    private static final Set<String> ALLOWED_ARGS = Set.of(ConditionalReadSupport.ARGUMENT);
+    private static final int DEFAULT_MANIFEST_MAX_CHARS = 100_000;
+    private static final Set<String> ALLOWED_ARGS = Set.of(
+            "include_xml",
+            "start_line",
+            "max_lines",
+            "max_chars",
+            ConditionalReadSupport.ARGUMENT
+    );
     private final JadxSessionContext session;
 
     public GetManifestTool(JadxSessionContext session) {
@@ -48,12 +58,16 @@ public final class GetManifestTool implements McpTool {
 
     @Override
     public String description() {
-        return "Read decoded AndroidManifest.xml and extract structured package, SDK versions, application flags, qualified permissions (with maxSdkVersion), components, and owner-scoped <meta-data> entries.";
+        return "Read decoded AndroidManifest.xml and extract structured package, SDK versions, application flags, qualified permissions, components with intent-filter schemes/hosts/actions, and owner-scoped <meta-data> entries (supports include_xml=false or paginated XML reads).";
     }
 
     @Override
     public JsonObject inputSchema() {
         Map<String, JsonObject> props = new LinkedHashMap<>();
+        props.put("include_xml", JsonSchemas.bool(true, "Include decoded AndroidManifest.xml text in content_text (set false for compact summary-only inspection)."));
+        props.put("start_line", JsonSchemas.integer(1, 10_000_000, 1, "1-based starting line number when paginating content_text."));
+        props.put("max_lines", JsonSchemas.optionalInteger(1, SourcePagingSupport.MAX_ALLOWED_LINES, "Optional maximum XML lines to return from start_line."));
+        props.put("max_chars", JsonSchemas.integer(64, SourcePagingSupport.MAX_ALLOWED_CHARS, DEFAULT_MANIFEST_MAX_CHARS, "Maximum XML characters to return in content_text."));
         props.put(ConditionalReadSupport.ARGUMENT, ConditionalReadSupport.schemaProperty());
         return JsonSchemas.object(props, List.of());
     }
@@ -61,6 +75,11 @@ public final class GetManifestTool implements McpTool {
     @Override
     public JsonObject execute(JsonObject arguments) {
         ToolArguments.rejectUnknown(arguments, ALLOWED_ARGS);
+        boolean includeXml = ToolArguments.bool(arguments, "include_xml", true);
+        int startLine = ToolArguments.integer(arguments, "start_line", 1, 1, 10_000_000);
+        Integer maxLines = ToolArguments.optionalInteger(arguments, "max_lines", 1, SourcePagingSupport.MAX_ALLOWED_LINES);
+        int maxChars = ToolArguments.integer(arguments, "max_chars", DEFAULT_MANIFEST_MAX_CHARS, 64, SourcePagingSupport.MAX_ALLOWED_CHARS);
+        PageRequest pageRequest = new PageRequest(startLine, maxLines, maxChars);
         String ifSha256 = ConditionalReadSupport.parse(arguments);
 
         JadxDecompiler decompiler = session.requireDecompiler();
@@ -92,17 +111,29 @@ public final class GetManifestTool implements McpTool {
 
         String sha256 = Hashing.sha256(xml);
         JsonObject summary = parseManifestSummary(xml);
+        PageSlice page = SourcePagingSupport.paginate(xml, pageRequest);
 
         JsonObject structured = new JsonObject();
         structured.addProperty("path", "AndroidManifest.xml");
         structured.add("summary", summary);
-        structured.addProperty("sha256", sha256);
-        structured.addProperty("line_count", DecompileClassTool.countLines(xml));
+        SourcePagingSupport.applyMetadata(structured, page, sha256);
+        structured.addProperty("xml_omitted", !includeXml);
         structured.addProperty("unchanged", false);
-        structured.addProperty("content_text", xml);
+        if (includeXml) {
+            structured.addProperty("content_text", page.text());
+        } else {
+            structured.addProperty("returned_lines", 0);
+            structured.addProperty("returned_chars", 0);
+            structured.addProperty("end_line", 0);
+            structured.addProperty("has_more", false);
+            structured.addProperty("truncated", false);
+            structured.add("next_line", JsonNull.INSTANCE);
+            structured.remove("page_sha256");
+        }
 
         if (ConditionalReadSupport.matches(ifSha256, sha256)) {
             ConditionalReadSupport.markUnchanged(structured, "content_text");
+            structured.addProperty("xml_omitted", true);
             return McpTool.successResult(
                     String.format("AndroidManifest.xml is unchanged (sha256=%s).", sha256),
                     structured
@@ -112,8 +143,15 @@ public final class GetManifestTool implements McpTool {
         String pkg = summary.has("package") && !summary.get("package").isJsonNull()
                 ? summary.get("package").getAsString()
                 : "unknown";
+        String xmlNote = !includeXml
+                ? " [summary only, xml_omitted=true]"
+                : (page.truncated()
+                        ? String.format(" [lines %d..%d of %d, next_line=%s]",
+                                page.startLine(), page.endLine(), page.totalLines(),
+                                page.nextLine() != null ? page.nextLine().toString() : "none")
+                        : "");
         return McpTool.successResult(
-                String.format("Decoded AndroidManifest.xml (package=%s).", pkg),
+                String.format("Decoded AndroidManifest.xml (package=%s, %d lines)%s.", pkg, page.totalLines(), xmlNote),
                 structured
         );
     }
@@ -277,24 +315,84 @@ public final class GetManifestTool implements McpTool {
                 String rawName = androidAttr(el, "name");
                 String fullName = qualifyComponentName(pkg, rawName);
                 String exportedAttr = androidAttr(el, "exported");
-                JsonArray actions = new JsonArray();
+                Set<String> distinctActions = new LinkedHashSet<>();
+                JsonArray intentFilters = new JsonArray();
                 boolean hasIntentFilter = false;
 
                 NodeList sub = el.getChildNodes();
                 for (int j = 0; j < sub.getLength(); j++) {
                     if (sub.item(j) instanceof Element filterEl && "intent-filter".equals(filterEl.getTagName())) {
                         hasIntentFilter = true;
-                        NodeList actionNodes = filterEl.getElementsByTagName("action");
-                        for (int k = 0; k < actionNodes.getLength(); k++) {
-                            if (actionNodes.item(k) instanceof Element actEl) {
-                                String actName = androidAttr(actEl, "name");
-                                if (actName != null) {
-                                    actions.add(actName);
+                        Set<String> fActions = new LinkedHashSet<>();
+                        Set<String> fCategories = new LinkedHashSet<>();
+                        Set<String> fSchemes = new LinkedHashSet<>();
+                        Set<String> fHosts = new LinkedHashSet<>();
+                        Set<String> fPaths = new LinkedHashSet<>();
+                        Set<String> fMimeTypes = new LinkedHashSet<>();
+
+                        NodeList fChildren = filterEl.getChildNodes();
+                        for (int k = 0; k < fChildren.getLength(); k++) {
+                            if (!(fChildren.item(k) instanceof Element fChild)) {
+                                continue;
+                            }
+                            switch (fChild.getTagName()) {
+                                case "action" -> {
+                                    String actName = androidAttr(fChild, "name");
+                                    if (actName != null && !actName.isBlank()) {
+                                        distinctActions.add(actName);
+                                        fActions.add(actName);
+                                    }
+                                }
+                                case "category" -> {
+                                    String catName = androidAttr(fChild, "name");
+                                    if (catName != null && !catName.isBlank()) {
+                                        fCategories.add(catName);
+                                    }
+                                }
+                                case "data" -> {
+                                    String scheme = androidAttr(fChild, "scheme");
+                                    if (scheme != null && !scheme.isBlank()) {
+                                        fSchemes.add(scheme);
+                                    }
+                                    String host = androidAttr(fChild, "host");
+                                    String port = androidAttr(fChild, "port");
+                                    if (host != null && !host.isBlank()) {
+                                        fHosts.add(port != null && !port.isBlank() ? host + ":" + port : host);
+                                    }
+                                    for (String pAttr : List.of("path", "pathPrefix", "pathPattern", "pathSuffix")) {
+                                        String pVal = androidAttr(fChild, pAttr);
+                                        if (pVal != null && !pVal.isBlank()) {
+                                            fPaths.add(pVal);
+                                        }
+                                    }
+                                    String mime = androidAttr(fChild, "mimeType");
+                                    if (mime != null && !mime.isBlank()) {
+                                        fMimeTypes.add(mime);
+                                    }
+                                }
+                                default -> {
                                 }
                             }
                         }
+                        JsonObject filterObj = new JsonObject();
+                        filterObj.add("actions", toJsonArray(fActions));
+                        filterObj.add("categories", toJsonArray(fCategories));
+                        if (!fSchemes.isEmpty()) {
+                            filterObj.add("data_schemes", toJsonArray(fSchemes));
+                        }
+                        if (!fHosts.isEmpty()) {
+                            filterObj.add("data_hosts", toJsonArray(fHosts));
+                        }
+                        if (!fPaths.isEmpty()) {
+                            filterObj.add("data_paths", toJsonArray(fPaths));
+                        }
+                        if (!fMimeTypes.isEmpty()) {
+                            filterObj.add("mime_types", toJsonArray(fMimeTypes));
+                        }
+                        intentFilters.add(filterObj);
                     }
                 }
+                JsonArray actions = toJsonArray(distinctActions);
 
                 boolean effectivelyExported = exportedAttr != null
                         ? "true".equalsIgnoreCase(exportedAttr)
@@ -320,6 +418,9 @@ public final class GetManifestTool implements McpTool {
                     addNullable(item, "authorities", androidAttr(el, "authorities"));
                 }
                 item.add("intent_actions", actions);
+                if (!intentFilters.isEmpty()) {
+                    item.add("intent_filters", intentFilters);
+                }
                 if (!componentMeta.isEmpty()) {
                     item.add("meta_data", componentMeta);
                 }
@@ -327,6 +428,14 @@ public final class GetManifestTool implements McpTool {
             }
         }
         return list;
+    }
+
+    private static JsonArray toJsonArray(Set<String> values) {
+        JsonArray arr = new JsonArray();
+        for (String val : values) {
+            arr.add(val);
+        }
+        return arr;
     }
 
     private static String qualifyComponentName(String pkg, String name) {

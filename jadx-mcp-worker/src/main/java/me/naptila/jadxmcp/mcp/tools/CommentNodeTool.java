@@ -11,6 +11,8 @@ import jadx.api.data.IJavaCodeRef;
 import jadx.api.data.impl.JadxCodeComment;
 import jadx.api.data.impl.JadxCodeRef;
 import jadx.api.data.impl.JadxNodeRef;
+import jadx.api.plugins.input.data.ICodeReader;
+import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
@@ -133,6 +135,9 @@ public final class CommentNodeTool implements McpTool {
 
         JadxNodeRef nodeRef;
         JsonObject targetDesc;
+        String targetSummaryLabel;
+        Boolean exactInsnMatch = null;
+        Integer nearestInsnOffset = null;
         switch (targetType) {
             case "method" -> {
                 if (methodName == null && methodShortId == null) {
@@ -154,8 +159,37 @@ public final class CommentNodeTool implements McpTool {
                     return McpTool.errorResult(err.get("message").getAsString(), err);
                 }
                 JavaMethod method = mLookup.method();
+                MethodNode mthNode = method.getMethodNode();
+                if (insnOffset != null) {
+                    if (mthNode.isNoCode()) {
+                        return ToolErrors.error(
+                                "invalid_insn_offset",
+                                "Cannot attach insn_offset comment to an abstract or native method with no bytecode."
+                        );
+                    }
+                    ICodeReader reader = mthNode.getCodeReader();
+                    if (reader != null) {
+                        int unitsCount = reader.getUnitsCount();
+                        if (unitsCount > 0 && insnOffset >= unitsCount) {
+                            return ToolErrors.error(
+                                    "invalid_insn_offset",
+                                    "insn_offset " + insnOffset + " exceeds method bytecode size (" + unitsCount
+                                            + " units); inspect valid insn_offsets via get_class_smali."
+                            );
+                        }
+                        if (session.getPoisonClass(cls.getRawName()) == null) {
+                            int[] probe = probeInstructionOffset(reader, insnOffset);
+                            if (probe != null) {
+                                exactInsnMatch = probe[0] == 1;
+                                nearestInsnOffset = probe[1] >= 0 ? probe[1] : null;
+                            }
+                        }
+                    }
+                }
                 nodeRef = JadxNodeRef.forMth(method);
                 targetDesc = NodeLookupSupport.describeNode(method);
+                targetSummaryLabel = cls.getFullName() + "#" + mthNode.getAlias()
+                        + (insnOffset != null ? "@" + insnOffset : "");
             }
             case "field" -> {
                 if (fieldName == null && fieldShortId == null) {
@@ -179,10 +213,12 @@ public final class CommentNodeTool implements McpTool {
                 JavaField field = fLookup.field();
                 nodeRef = JadxNodeRef.forFld(field);
                 targetDesc = NodeLookupSupport.describeNode(field);
+                targetSummaryLabel = cls.getFullName() + "#" + field.getFieldNode().getAlias();
             }
             default -> {
                 nodeRef = JadxNodeRef.forCls(cls);
                 targetDesc = NodeLookupSupport.describeNode(cls);
+                targetSummaryLabel = cls.getFullName();
             }
         }
 
@@ -199,6 +235,12 @@ public final class CommentNodeTool implements McpTool {
         structured.add("target", targetDesc);
         if (insnOffset != null) {
             structured.addProperty("insn_offset", insnOffset);
+            if (exactInsnMatch != null) {
+                structured.addProperty("exact_insn_match", exactInsnMatch);
+                if (!exactInsnMatch && nearestInsnOffset != null) {
+                    structured.addProperty("nearest_insn_offset", nearestInsnOffset);
+                }
+            }
         } else {
             structured.add("insn_offset", JsonNull.INSTANCE);
         }
@@ -208,8 +250,33 @@ public final class CommentNodeTool implements McpTool {
         structured.addProperty("total_comments", session.codeData().getComments().size());
 
         String summary = delete
-                ? (mutated ? "Removed comment on " + cls.getFullName() + "." : "No existing comment to remove on " + cls.getFullName() + ".")
-                : "Attached " + style.name().toLowerCase(Locale.ROOT) + " comment on " + cls.getFullName() + ".";
+                ? (mutated ? "Removed comment on " + targetSummaryLabel + "." : "No existing comment to remove on " + targetSummaryLabel + ".")
+                : "Attached " + style.name().toLowerCase(Locale.ROOT) + " comment on " + targetSummaryLabel + ".";
         return McpTool.successResult(summary, structured);
+    }
+
+    private static int[] probeInstructionOffset(ICodeReader reader, int targetOffset) {
+        int[] exactAndNearest = {0, -1, Integer.MAX_VALUE};
+        try {
+            reader.copy().visitInstructions(insn -> {
+                if (insn != null) {
+                    int off = insn.getOffset();
+                    if (off == targetOffset) {
+                        exactAndNearest[0] = 1;
+                        exactAndNearest[1] = off;
+                        exactAndNearest[2] = 0;
+                    } else if (off >= 0) {
+                        int dist = Math.abs(off - targetOffset);
+                        if (dist < exactAndNearest[2]) {
+                            exactAndNearest[2] = dist;
+                            exactAndNearest[1] = off;
+                        }
+                    }
+                }
+            });
+            return new int[]{exactAndNearest[0], exactAndNearest[1]};
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 }

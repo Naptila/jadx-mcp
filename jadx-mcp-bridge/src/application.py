@@ -158,7 +158,7 @@ class BridgeToolService:
         if name == "jadx_open":
             return await self._open(arguments)
         if name == "jadx_list":
-            return await self._list_sessions()
+            return await self._list_sessions(arguments)
         if name == "set_idle_ttl":
             return await self._set_idle_ttl(arguments)
         if name == "jadx_save":
@@ -417,7 +417,18 @@ class BridgeToolService:
             isError=False,
         )
 
-    async def _list_sessions(self) -> types.CallToolResult:
+    async def _list_sessions(
+        self,
+        arguments: dict[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        clear_terminated = (
+            bool(arguments.get("clear_terminated", False))
+            if isinstance(arguments, dict)
+            else False
+        )
+        cleared_count = 0
+        if clear_terminated:
+            cleared_count = await self._sessions.clear_terminated()
         now = time.monotonic()
         snapshot = await self._sessions.snapshot_state()
         sessions = [
@@ -430,7 +441,9 @@ class BridgeToolService:
             if snapshot.occupied_slots == 0
             else f"{len(sessions)} JADX session(s) open, {len(snapshot.pending_ids)} starting."
         )
-        if terminated:
+        if cleared_count > 0:
+            text += f" (Cleared {cleared_count} terminated session record(s).)"
+        elif terminated:
             text += f" ({len(terminated)} terminated session diagnostic record(s) retained.)"
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=text)],
@@ -441,6 +454,7 @@ class BridgeToolService:
                     for sid in snapshot.pending_ids
                 ],
                 "terminated_sessions": terminated,
+                "cleared_terminated_count": cleared_count,
                 "occupied_slots": snapshot.occupied_slots,
                 "max_sessions": snapshot.max_sessions,
                 "available_slots": snapshot.max_sessions - snapshot.occupied_slots,

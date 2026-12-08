@@ -4,6 +4,8 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
+import jadx.api.data.ICodeRename;
+import jadx.api.data.IJavaNodeRef;
 import jadx.core.dex.info.ClassInfo;
 import jadx.core.dex.info.FieldInfo;
 import jadx.core.dex.info.MethodInfo;
@@ -34,6 +36,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,15 +48,21 @@ import java.util.Set;
  * (Tiny v2, ProGuard, Enigma, SRG, TSRG, Recaf Simple) without triggering class decompilation.
  */
 public final class ExportMappingsTool implements McpTool {
+    private static final int DEFAULT_INLINE_MAX_CHARS = 200_000;
+    private static final int MAX_INLINE_CHARS = 2_000_000;
     private static final Set<String> ALLOWED_ARGS = Set.of(
             "format",
             "direction",
+            "scope",
             "output_path",
             "overwrite",
+            "include_content",
+            "max_chars",
             ConditionalReadSupport.ARGUMENT
     );
     private static final Map<String, MappingFormat> WRITABLE_FORMATS = buildWritableFormats();
     private static final Set<String> DIRECTIONS = Set.of("original_to_current", "current_to_original");
+    private static final Set<String> SCOPES = Set.of("user", "all");
 
     private final JadxSessionContext session;
 
@@ -67,7 +77,7 @@ public final class ExportMappingsTool implements McpTool {
 
     @Override
     public String description() {
-        return "Export active class, method, and field renames in Tiny v2 ('tiny_2' / 'tiny2'), ProGuard ('proguard'), Enigma, SRG/XSRG, TSRG ('tsrg' / 'tsrg_2'), or Recaf Simple format.";
+        return "Export symbol renames in Tiny v2 ('tiny_2' / 'tiny2'), ProGuard ('proguard'), Enigma, SRG/XSRG, TSRG ('tsrg' / 'tsrg_2'), CSRG, JAM, Recaf Simple, or JOBF format (defaults to user/imported renames only).";
     }
 
     @Override
@@ -83,8 +93,15 @@ public final class ExportMappingsTool implements McpTool {
                 "original_to_current",
                 "Mapping namespace direction ('current_to_original' produces standard ProGuard renamed -> obfuscated layout)."
         ));
+        props.put("scope", JsonSchemas.enumString(
+                List.of("user", "all"),
+                "user",
+                "Rename scope: 'user' exports only explicit user/imported session renames; 'all' also includes JADX auto-deobfuscator aliases."
+        ));
         props.put("output_path", JsonSchemas.string("Optional absolute file path to atomically save the exported mapping text."));
         props.put("overwrite", JsonSchemas.bool(false, "Allow replacing an existing output_path."));
+        props.put("include_content", JsonSchemas.optionalBoolean("Include inline content_text in the response (defaults to true when output_path is omitted, false when output_path is set)."));
+        props.put("max_chars", JsonSchemas.integer(64, MAX_INLINE_CHARS, DEFAULT_INLINE_MAX_CHARS, "Maximum inline content_text characters when include_content is active."));
         props.put(ConditionalReadSupport.ARGUMENT, ConditionalReadSupport.schemaProperty());
         return JsonSchemas.object(props, List.of());
     }
@@ -95,12 +112,43 @@ public final class ExportMappingsTool implements McpTool {
         String requestedFormat = ToolArguments.enumString(arguments, "format", "tiny_2", WRITABLE_FORMATS.keySet());
         String canonicalFormat = canonicalizeFormatName(requestedFormat);
         String direction = ToolArguments.enumString(arguments, "direction", "original_to_current", DIRECTIONS);
+        String scope = ToolArguments.enumString(arguments, "scope", "user", SCOPES);
         String outputPath = ToolArguments.optionalString(arguments, "output_path");
         boolean overwrite = ToolArguments.bool(arguments, "overwrite", false);
+        Boolean includeContentOpt = ToolArguments.optionalBoolean(arguments, "include_content");
+        boolean includeContent = includeContentOpt != null ? includeContentOpt : (outputPath == null);
+        int maxChars = ToolArguments.integer(arguments, "max_chars", DEFAULT_INLINE_MAX_CHARS, 64, MAX_INLINE_CHARS);
         String ifSha256 = ConditionalReadSupport.parse(arguments);
 
         MappingFormat format = WRITABLE_FORMATS.get(canonicalFormat);
         boolean reverse = "current_to_original".equals(direction);
+        boolean userOnly = "user".equals(scope);
+
+        Set<String> userRenamedClasses = new HashSet<>();
+        Set<String> userRenamedPkgs = new HashSet<>();
+        Map<String, Set<String>> userRenamedFields = new HashMap<>();
+        Map<String, Set<String>> userRenamedMethods = new HashMap<>();
+        if (userOnly) {
+            for (ICodeRename r : session.codeData().getRenames()) {
+                if (r.getCodeRef() != null || r.getNewName() == null || r.getNewName().isBlank()) {
+                    continue;
+                }
+                IJavaNodeRef ref = r.getNodeRef();
+                if (ref == null || ref.getType() == null) {
+                    continue;
+                }
+                switch (ref.getType()) {
+                    case PKG -> userRenamedPkgs.add(ref.getDeclaringClass());
+                    case CLASS -> userRenamedClasses.add(ref.getDeclaringClass());
+                    case FIELD -> userRenamedFields
+                            .computeIfAbsent(ref.getDeclaringClass(), k -> new HashSet<>())
+                            .add(ref.getShortId());
+                    case METHOD -> userRenamedMethods
+                            .computeIfAbsent(ref.getDeclaringClass(), k -> new HashSet<>())
+                            .add(ref.getShortId());
+                }
+            }
+        }
 
         JadxDecompiler decompiler = session.requireDecompiler();
         MemoryMappingTree tree = new MemoryMappingTree();
@@ -117,22 +165,35 @@ public final class ExportMappingsTool implements McpTool {
                     ToolCancellation.checkCancelled();
                     ClassNode clsNode = cls.getClassNode();
                     ClassInfo clsInfo = clsNode.getClassInfo();
+                    String rawClsKey = clsNode.getRawName();
+                    String rawPkg = clsInfo.getPackage();
                     String rawInternal = toInternalName(clsInfo.makeRawFullName());
                     String aliasInternal = stripDefpackage(toInternalName(clsInfo.makeAliasRawFullName()));
-                    boolean clsRenamed = !rawInternal.equals(aliasInternal);
+                    boolean clsUserRenamed = !userOnly
+                            || userRenamedClasses.contains(rawClsKey)
+                            || isUnderRenamedPackage(rawPkg, userRenamedPkgs);
+                    boolean clsRenamed = clsUserRenamed && !rawInternal.equals(aliasInternal);
 
+                    Set<String> allowedFlds = userOnly ? userRenamedFields.getOrDefault(rawClsKey, Set.of()) : null;
                     List<FieldNode> renamedFields = new ArrayList<>();
                     for (FieldNode fld : clsNode.getFields()) {
                         FieldInfo fInfo = fld.getFieldInfo();
+                        if (userOnly && !allowedFlds.contains(fInfo.getShortId())) {
+                            continue;
+                        }
                         String alias = fld.getAlias();
                         if (alias != null && !alias.equals(fInfo.getName())) {
                             renamedFields.add(fld);
                         }
                     }
 
+                    Set<String> allowedMths = userOnly ? userRenamedMethods.getOrDefault(rawClsKey, Set.of()) : null;
                     List<MethodNode> renamedMethods = new ArrayList<>();
                     for (MethodNode mth : clsNode.getMethods()) {
                         MethodInfo mInfo = mth.getMethodInfo();
+                        if (userOnly && !allowedMths.contains(mInfo.getShortId())) {
+                            continue;
+                        }
                         String alias = mth.getAlias();
                         if (alias != null && !alias.equals(mInfo.getName()) && !mInfo.isConstructor() && !mInfo.isClassInit()) {
                             renamedMethods.add(mth);
@@ -143,8 +204,9 @@ public final class ExportMappingsTool implements McpTool {
                         continue;
                     }
 
+                    String effectiveDstCls = clsRenamed ? aliasInternal : rawInternal;
                     if (tree.visitClass(rawInternal)) {
-                        tree.visitDstName(MappedElementKind.CLASS, 0, aliasInternal);
+                        tree.visitDstName(MappedElementKind.CLASS, 0, effectiveDstCls);
                         if (clsRenamed) {
                             exportedClasses++;
                         }
@@ -186,7 +248,9 @@ public final class ExportMappingsTool implements McpTool {
                 tree.accept(visitor, VisitOrder.createByName());
             }
             String content = stringWriter.toString();
-            String sha256 = Hashing.sha256(content);
+            byte[] utf8Bytes = content.getBytes(StandardCharsets.UTF_8);
+            long sizeBytes = utf8Bytes.length;
+            String sha256 = Hashing.sha256(utf8Bytes);
 
             String writtenFile = null;
             if (outputPath != null) {
@@ -198,7 +262,7 @@ public final class ExportMappingsTool implements McpTool {
                         session.protectedInputPaths(),
                         dest,
                         overwrite,
-                        temp -> Files.writeString(temp, content, StandardCharsets.UTF_8),
+                        temp -> Files.write(temp, utf8Bytes),
                         p -> {
                             if (!Files.isRegularFile(p)) {
                                 throw new java.io.IOException("mapping file was not created");
@@ -206,14 +270,26 @@ public final class ExportMappingsTool implements McpTool {
                         }
                 );
                 writtenFile = installed.path().toString();
+                sizeBytes = installed.sizeBytes();
             }
+
+            boolean contentTruncated = includeContent && content.length() > maxChars;
+            String inlineText = includeContent
+                    ? (contentTruncated ? content.substring(0, maxChars) : content)
+                    : null;
 
             JsonObject structured = new JsonObject();
             structured.addProperty("format", canonicalFormat);
             structured.addProperty("direction", direction);
+            structured.addProperty("scope", scope);
             structured.addProperty("exported_classes", exportedClasses);
             structured.addProperty("exported_methods", exportedMethods);
             structured.addProperty("exported_fields", exportedFields);
+            structured.addProperty("size_bytes", sizeBytes);
+            structured.addProperty("total_chars", content.length());
+            structured.addProperty("returned_chars", inlineText != null ? inlineText.length() : 0);
+            structured.addProperty("content_omitted", !includeContent);
+            structured.addProperty("truncated", contentTruncated);
             if (writtenFile != null) {
                 structured.addProperty("output_path", writtenFile);
             } else {
@@ -221,10 +297,13 @@ public final class ExportMappingsTool implements McpTool {
             }
             structured.addProperty("sha256", sha256);
             structured.addProperty("unchanged", false);
-            structured.addProperty("content_text", content);
+            if (inlineText != null) {
+                structured.addProperty("content_text", inlineText);
+            }
 
             if (ConditionalReadSupport.matches(ifSha256, sha256)) {
                 ConditionalReadSupport.markUnchanged(structured, "content_text");
+                structured.addProperty("content_omitted", true);
                 return McpTool.successResult(
                         String.format("Exported mappings (%s) unchanged (sha256=%s).", canonicalFormat, sha256),
                         structured
@@ -232,12 +311,15 @@ public final class ExportMappingsTool implements McpTool {
             }
 
             return McpTool.successResult(
-                    String.format("Exported mappings in %s format (%d classes, %d methods, %d fields)%s.",
+                    String.format("Exported %s mappings in %s format (%d classes, %d methods, %d fields, %d bytes)%s%s.",
+                            scope,
                             canonicalFormat,
                             exportedClasses,
                             exportedMethods,
                             exportedFields,
-                            writtenFile != null ? " to " + writtenFile : ""),
+                            sizeBytes,
+                            writtenFile != null ? " to " + writtenFile : "",
+                            contentTruncated ? " [inline content_text truncated to max_chars]" : ""),
                     structured
             );
         } catch (FileAlreadyExistsException ex) {
@@ -251,6 +333,21 @@ public final class ExportMappingsTool implements McpTool {
                     "Failed to export mappings: " + ToolErrors.safeExceptionMessage(ex)
             );
         }
+    }
+
+    private static boolean isUnderRenamedPackage(String rawPkg, Set<String> userRenamedPkgs) {
+        if (rawPkg == null || userRenamedPkgs.isEmpty()) {
+            return false;
+        }
+        if (userRenamedPkgs.contains(rawPkg)) {
+            return true;
+        }
+        for (String renamedPkg : userRenamedPkgs) {
+            if (renamedPkg != null && !renamedPkg.isEmpty() && rawPkg.startsWith(renamedPkg + ".")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String canonicalizeFormatName(String name) {

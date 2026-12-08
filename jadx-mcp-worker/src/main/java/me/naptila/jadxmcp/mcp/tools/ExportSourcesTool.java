@@ -150,6 +150,7 @@ public final class ExportSourcesTool implements McpTool {
             structured.addProperty("output_path", installed.path().toString());
             structured.addProperty("output_type", "zip");
             structured.addProperty("size_bytes", installed.sizeBytes());
+            structured.addProperty("total_bytes", installed.sizeBytes());
             structured.addProperty("exported_files", entryCounter.get());
             structured.addProperty("include_sources", includeSources);
             structured.addProperty("include_resources", includeResources);
@@ -186,22 +187,27 @@ public final class ExportSourcesTool implements McpTool {
         }
 
         Set<String> skippedPoison = runIsolatedExport(dirDest, pkgFilter, includeSources, includeResources, exportGradle);
-        long fileCount;
+        long fileCount = 0L;
+        long totalBytes = 0L;
         try (Stream<Path> walk = Files.walk(dirDest)) {
-            fileCount = walk.filter(Files::isRegularFile).count();
+            for (Path p : walk.filter(Files::isRegularFile).toList()) {
+                fileCount++;
+                totalBytes += Files.size(p);
+            }
         }
 
         JsonObject structured = new JsonObject();
         structured.addProperty("output_path", dirDest.toRealPath().toString());
         structured.addProperty("output_type", "directory");
         structured.addProperty("exported_files", fileCount);
+        structured.addProperty("total_bytes", totalBytes);
         structured.addProperty("include_sources", includeSources);
         structured.addProperty("include_resources", includeResources);
         structured.addProperty("export_gradle", exportGradle);
         addSkippedPoisonMetadata(structured, skippedPoison);
 
         return McpTool.successResult(
-                String.format("Exported %d files to directory %s.", fileCount, dirDest),
+                String.format("Exported %d files (%d bytes) to directory %s.", fileCount, totalBytes, dirDest),
                 structured
         );
     }

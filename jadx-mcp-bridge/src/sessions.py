@@ -228,6 +228,12 @@ class SessionManager:
         async with self._lock:
             return self._terminated.pop(sid, None)
 
+    async def clear_terminated(self) -> int:
+        async with self._lock:
+            cleared = len(self._terminated)
+            self._terminated.clear()
+            return cleared
+
     async def begin_close(self, sid: str) -> Session | None:
         """Atomically stop new routed calls before the close lock is acquired."""
         async with self._lock:

@@ -119,4 +119,15 @@ public final class ToolArguments {
         }
         return element.getAsBoolean();
     }
+
+    public static Boolean optionalBoolean(JsonObject arguments, String name) {
+        JsonElement element = arguments.get(name);
+        if (element == null || element instanceof JsonNull) {
+            return null;
+        }
+        if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException(name + " must be a boolean");
+        }
+        return element.getAsBoolean();
+    }
 }

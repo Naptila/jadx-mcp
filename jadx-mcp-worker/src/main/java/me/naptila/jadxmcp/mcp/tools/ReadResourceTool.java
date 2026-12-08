@@ -109,6 +109,16 @@ public final class ReadResourceTool implements McpTool {
         String detectedFormat = sniffFormat(fullBytes, text, loaded.decodedXmlOrTable());
         boolean returnAsText = !"base64".equals(encoding) && text != null;
 
+        if (fullBytes.length > 0 && offset > fullBytes.length) {
+            JsonObject err = new JsonObject();
+            err.addProperty("error", "offset_out_of_range");
+            err.addProperty("message", "Requested offset " + offset + " exceeds resource total_bytes (" + fullBytes.length + ").");
+            err.addProperty("path", loaded.path());
+            err.addProperty("total_bytes", fullBytes.length);
+            err.addProperty("requested_offset", offset);
+            return McpTool.errorResult(err.get("message").getAsString(), err);
+        }
+
         int start = Math.min(offset, fullBytes.length);
         int end = Math.min(fullBytes.length, start + maxBytes);
         byte[] slice = Arrays.copyOfRange(fullBytes, start, end);
@@ -140,6 +150,12 @@ public final class ReadResourceTool implements McpTool {
 
         if (ConditionalReadSupport.matches(ifSha256, resourceSha256)) {
             structured.addProperty("unchanged", true);
+            structured.addProperty("page_bytes", 0);
+            structured.addProperty("returned_bytes", 0);
+            structured.addProperty("has_more", false);
+            structured.addProperty("truncated", false);
+            structured.add("next_offset", JsonNull.INSTANCE);
+            structured.remove("page_sha256");
             return McpTool.successResult(
                     String.format("Resource %s is unchanged (resource_sha256=%s).", loaded.path(), resourceSha256),
                     structured

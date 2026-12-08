@@ -15,6 +15,7 @@ import jadx.core.dex.nodes.ClassNode;
 import jadx.core.dex.nodes.FieldNode;
 import jadx.core.dex.nodes.MethodNode;
 
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
@@ -65,9 +66,10 @@ public final class NodeLookupSupport {
     public static ClassLookupResult findClass(JadxDecompiler decompiler, String query) {
         String normalized = normalizeClassQuery(query);
         Set<String> variants = new LinkedHashSet<>();
-        variants.add(normalized);
-        if (normalized.contains("$")) {
-            variants.add(normalized.replace('$', '.'));
+        addQueryVariants(variants, normalized);
+        if (hasNonAscii(normalized)) {
+            addQueryVariants(variants, Normalizer.normalize(normalized, Normalizer.Form.NFC));
+            addQueryVariants(variants, Normalizer.normalize(normalized, Normalizer.Form.NFD));
         }
 
         for (String variant : variants) {
@@ -83,13 +85,85 @@ public final class NodeLookupSupport {
 
         List<JavaClass> allClasses = decompiler.getClassesWithInners();
         for (JavaClass cls : allClasses) {
-            if (matchesClassExact(cls, normalized)) {
-                return ClassLookupResult.found(cls);
+            for (String variant : variants) {
+                if (matchesClassExact(cls, variant)) {
+                    return ClassLookupResult.found(cls);
+                }
+            }
+        }
+
+        if (hasNonAscii(normalized)) {
+            String nfcTarget = Normalizer.normalize(normalized, Normalizer.Form.NFC);
+            for (JavaClass cls : allClasses) {
+                if (matchesClassNormalizedNfc(cls, nfcTarget)) {
+                    return ClassLookupResult.found(cls);
+                }
             }
         }
 
         List<String> suggestions = suggestClasses(allClasses, normalized, 5);
         return ClassLookupResult.notFound(suggestions);
+    }
+
+    private static void addQueryVariants(Set<String> variants, String candidate) {
+        if (candidate == null || candidate.isEmpty()) {
+            return;
+        }
+        variants.add(candidate);
+        if (candidate.contains("$")) {
+            variants.add(candidate.replace('$', '.'));
+        }
+        if (!candidate.contains(".")) {
+            variants.add("defpackage." + candidate);
+            if (candidate.contains("$")) {
+                variants.add("defpackage." + candidate.replace('$', '.'));
+            }
+        }
+    }
+
+    private static boolean hasNonAscii(String text) {
+        if (text == null) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > 0x7F) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean equalsUnicodeEquivalent(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a.equals(b)) {
+            return true;
+        }
+        if (!hasNonAscii(a) && !hasNonAscii(b)) {
+            return false;
+        }
+        return Normalizer.normalize(a, Normalizer.Form.NFC)
+                .equals(Normalizer.normalize(b, Normalizer.Form.NFC));
+    }
+
+    private static boolean matchesClassNormalizedNfc(JavaClass cls, String nfcTarget) {
+        ClassInfo info = cls.getClassNode().getClassInfo();
+        for (String candidate : List.of(
+                cls.getFullName(),
+                cls.getRawName(),
+                info.makeRawFullName(),
+                info.makeAliasRawFullName(),
+                info.getAliasFullName()
+        )) {
+            if (candidate != null) {
+                String candNfc = Normalizer.normalize(candidate, Normalizer.Form.NFC);
+                if (nfcTarget.equals(candNfc) || ("defpackage." + nfcTarget).equals(candNfc)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean matchesClassExact(JavaClass cls, String normalized) {
@@ -171,19 +245,26 @@ public final class NodeLookupSupport {
         List<MethodNode> matches = new ArrayList<>();
         for (MethodNode mthNode : allMethods) {
             MethodInfo info = mthNode.getMethodInfo();
+            String rawShortId = info.getShortId();
+            int paren = rawShortId.indexOf('(');
+            String desc = paren >= 0 ? rawShortId.substring(paren) : "";
+            String alias = mthNode.getAlias();
+            String aliasShortId = alias != null && !desc.isEmpty() ? alias + desc : null;
+
             if (targetShortId != null) {
-                if (targetShortId.equals(info.getShortId())) {
+                if (equalsUnicodeEquivalent(targetShortId, rawShortId)
+                        || (aliasShortId != null && equalsUnicodeEquivalent(targetShortId, aliasShortId))) {
                     return MethodLookupResult.found(toJavaMethod(decompiler, cls, mthNode));
                 }
                 continue;
             }
             if (targetName != null) {
-                String alias = mthNode.getAlias();
-                if (targetName.equals(alias)
-                        || targetName.equals(info.getName())
-                        || targetName.equals(info.getShortId())
-                        || targetName.equals(info.makeSignature(false))
-                        || targetName.equals(info.makeSignature(true))) {
+                if (equalsUnicodeEquivalent(targetName, alias)
+                        || equalsUnicodeEquivalent(targetName, info.getName())
+                        || equalsUnicodeEquivalent(targetName, rawShortId)
+                        || (aliasShortId != null && equalsUnicodeEquivalent(targetName, aliasShortId))
+                        || equalsUnicodeEquivalent(targetName, info.makeSignature(false))
+                        || equalsUnicodeEquivalent(targetName, info.makeSignature(true))) {
                     matches.add(mthNode);
                 }
             }
@@ -212,18 +293,25 @@ public final class NodeLookupSupport {
         List<FieldNode> matches = new ArrayList<>();
         for (FieldNode fldNode : allFields) {
             FieldInfo info = fldNode.getFieldInfo();
+            String rawShortId = info.getShortId();
+            int colon = rawShortId.indexOf(':');
+            String desc = colon >= 0 ? rawShortId.substring(colon) : "";
+            String alias = fldNode.getAlias();
+            String aliasShortId = alias != null && !desc.isEmpty() ? alias + desc : null;
+
             if (targetShortId != null) {
-                if (targetShortId.equals(info.getShortId())) {
+                if (equalsUnicodeEquivalent(targetShortId, rawShortId)
+                        || (aliasShortId != null && equalsUnicodeEquivalent(targetShortId, aliasShortId))) {
                     return FieldLookupResult.found(toJavaField(decompiler, fldNode));
                 }
                 continue;
             }
             if (targetName != null) {
-                String alias = fldNode.getAlias();
-                if (targetName.equals(alias)
-                        || targetName.equals(fldNode.getName())
-                        || targetName.equals(info.getName())
-                        || targetName.equals(info.getShortId())) {
+                if (equalsUnicodeEquivalent(targetName, alias)
+                        || equalsUnicodeEquivalent(targetName, fldNode.getName())
+                        || equalsUnicodeEquivalent(targetName, info.getName())
+                        || equalsUnicodeEquivalent(targetName, rawShortId)
+                        || (aliasShortId != null && equalsUnicodeEquivalent(targetName, aliasShortId))) {
                     matches.add(fldNode);
                 }
             }

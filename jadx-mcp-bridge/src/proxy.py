@@ -249,6 +249,7 @@ class WorkerToolProxy:
                     reserved_output = canonical_output
                     forwarded["output_path"] = str(reserved_output)
                 try:
+                    started_at = time.monotonic()
                     telemetry: dict[str, Any] = {}
                     result = await self._rpc_client.call_tool(
                         session.port,
@@ -259,6 +260,9 @@ class WorkerToolProxy:
                         timeout_sec=http_timeout,
                         telemetry_sink=telemetry,
                     )
+                    elapsed_ms = round((time.monotonic() - started_at) * 1000.0, 2)
+                    if isinstance(result.structuredContent, dict):
+                        result.structuredContent.setdefault("elapsed_ms", elapsed_ms)
                     if telemetry:
                         session.last_memory = telemetry
                     elif isinstance(result.structuredContent, dict) and isinstance(
@@ -279,6 +283,11 @@ class WorkerToolProxy:
         except PathReservationError as error:
             return _proxy_error(str(error), "invalid_output_path")
         except WorkerMethodError as error:
+            if error.code == -32602:
+                msg = str(error)
+                if msg.startswith("Invalid params: "):
+                    msg = msg[len("Invalid params: ") :]
+                return _proxy_error(msg, "invalid_params")
             if error.code in {-32004, -32005}:
                 with anyio.CancelScope(shield=True):
                     await self._wait_until_worker_idle(session, name, worker_deadline)

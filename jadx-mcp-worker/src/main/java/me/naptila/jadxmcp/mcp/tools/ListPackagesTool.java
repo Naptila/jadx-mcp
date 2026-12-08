@@ -86,12 +86,14 @@ public final class ListPackagesTool implements McpTool {
 
         JsonArray items = new JsonArray();
         for (JavaPackage pkg : slice) {
+            String rawPkg = pkg.getRawFullName();
+            boolean isDefaultPkg = pkg.isDefault() || rawPkg == null || rawPkg.isEmpty() || "defpackage".equals(rawPkg);
             JsonObject obj = new JsonObject();
             obj.addProperty("full_name", pkg.getFullName());
-            obj.addProperty("raw_name", pkg.getRawFullName());
+            obj.addProperty("raw_name", rawPkg != null ? rawPkg : "");
             obj.addProperty("class_count", pkg.getClasses().size());
             obj.addProperty("subpackage_count", pkg.getSubPackages().size());
-            obj.addProperty("is_default", pkg.isDefault());
+            obj.addProperty("is_default", isDefaultPkg);
             items.add(obj);
         }
 

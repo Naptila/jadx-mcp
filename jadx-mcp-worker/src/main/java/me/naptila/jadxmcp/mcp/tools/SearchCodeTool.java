@@ -23,6 +23,7 @@ import me.naptila.jadxmcp.mcp.util.ToolCancellation;
 import me.naptila.jadxmcp.mcp.util.ToolErrors;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,7 @@ public final class SearchCodeTool implements McpTool {
             "case_sensitive",
             "package_filter",
             "class_filter",
+            "class_offset",
             "offset",
             "limit",
             "max_scanned_classes"
@@ -70,7 +72,8 @@ public final class SearchCodeTool implements McpTool {
         props.put("case_sensitive", JsonSchemas.bool(false, "Enable case-sensitive matching."));
         props.put("package_filter", JsonSchemas.string("Optional package prefix filter to narrow decompilation scope."));
         props.put("class_filter", JsonSchemas.string("Optional case-insensitive substring filter on class full_name or raw_name."));
-        props.put("offset", JsonSchemas.integer(0, 1_000_000, 0, "Zero-based match offset for pagination."));
+        props.put("class_offset", JsonSchemas.integer(0, 1_000_000, 0, "Zero-based starting index into matching top-level classes for resuming budget-bounded scans via next_class_offset."));
+        props.put("offset", JsonSchemas.integer(0, 1_000_000, 0, "Zero-based match offset within the scanned class window for pagination."));
         props.put("limit", JsonSchemas.integer(1, 500, 100, "Maximum matching lines to return."));
         props.put("max_scanned_classes", JsonSchemas.integer(1, 100_000, 5000, "Work budget: maximum top-level classes to decompile and scan in one call."));
         return JsonSchemas.object(props, List.of("query"));
@@ -87,6 +90,7 @@ public final class SearchCodeTool implements McpTool {
         String normalizedPkg = pkgFilter != null ? pkgFilter.trim().replace('/', '.') : null;
         String classFilter = ToolArguments.optionalString(arguments, "class_filter");
         Predicate<String> classMatcher = ListPackagesTool.buildMatcher(classFilter, false);
+        int classOffset = ToolArguments.integer(arguments, "class_offset", 0, 0, 1_000_000);
         int offset = ToolArguments.integer(arguments, "offset", 0, 0, 1_000_000);
         int limit = ToolArguments.integer(arguments, "limit", 100, 1, 500);
         int maxScanned = ToolArguments.integer(arguments, "max_scanned_classes", 5000, 1, 100_000);
@@ -104,27 +108,37 @@ public final class SearchCodeTool implements McpTool {
 
         JadxDecompiler decompiler = session.requireDecompiler();
         BoundedLruCodeCache cache = session.codeCache();
-        JsonArray matches = new JsonArray();
-        List<String> failedClasses = new ArrayList<>();
-        int failedClassesTotal = 0;
-        int scannedClasses = 0;
-        int matchIndex = 0;
-        boolean hasMore = false;
-        boolean budgetExhausted = false;
-
-        outer:
+        List<JavaClass> candidateClasses = new ArrayList<>();
         for (JavaClass cls : decompiler.getClasses()) {
-            ToolCancellation.checkCancelled();
             if (normalizedPkg != null && !ListClassesTool.matchesPackagePrefix(cls, normalizedPkg)) {
                 continue;
             }
             if (classFilter != null && !classMatcher.test(cls.getFullName()) && !classMatcher.test(cls.getRawName())) {
                 continue;
             }
+            candidateClasses.add(cls);
+        }
+        candidateClasses.sort(Comparator.comparing(JavaClass::getRawName));
+        int totalCandidateClasses = candidateClasses.size();
+
+        JsonArray matches = new JsonArray();
+        List<String> failedClasses = new ArrayList<>();
+        int failedClassesTotal = 0;
+        int scannedClasses = 0;
+        int matchIndex = 0;
+        boolean hasMoreMatches = false;
+        boolean budgetExhausted = false;
+        Integer nextClassOffset = null;
+
+        outer:
+        for (int clsIdx = classOffset; clsIdx < totalCandidateClasses; clsIdx++) {
+            ToolCancellation.checkCancelled();
             if (scannedClasses >= maxScanned) {
                 budgetExhausted = true;
+                nextClassOffset = clsIdx;
                 break;
             }
+            JavaClass cls = candidateClasses.get(clsIdx);
 
             boolean wasCached = cache != null && cache.contains(cls.getFullName());
             scannedClasses++;
@@ -186,7 +200,7 @@ public final class SearchCodeTool implements McpTool {
                                 item.addProperty("location_kind", attr.locationKind());
                                 matches.add(item);
                             } else {
-                                hasMore = true;
+                                hasMoreMatches = true;
                                 break outer;
                             }
                         }
@@ -202,22 +216,32 @@ public final class SearchCodeTool implements McpTool {
             }
         }
 
-        boolean truncated = hasMore || budgetExhausted;
-        Integer nextOffset = hasMore ? (offset + matches.size()) : null;
+        boolean hasMore = hasMoreMatches || budgetExhausted;
+        boolean truncated = hasMore;
+        Integer nextOffset = hasMoreMatches ? Integer.valueOf(offset + matches.size()) : null;
 
         JsonObject structured = new JsonObject();
         structured.addProperty("query", query);
+        structured.addProperty("total_candidate_classes", totalCandidateClasses);
+        structured.addProperty("class_offset", classOffset);
         structured.addProperty("scanned_classes", scannedClasses);
         structured.addProperty("budget_exhausted", budgetExhausted);
         structured.addProperty("offset", offset);
         structured.addProperty("limit", limit);
         structured.addProperty("returned_count", matches.size());
         structured.addProperty("has_more", hasMore);
+        structured.addProperty("has_more_matches", hasMoreMatches);
+        structured.addProperty("has_more_classes", budgetExhausted);
         structured.addProperty("truncated", truncated);
         if (nextOffset != null) {
             structured.addProperty("next_offset", nextOffset);
         } else {
             structured.add("next_offset", JsonNull.INSTANCE);
+        }
+        if (nextClassOffset != null) {
+            structured.addProperty("next_class_offset", nextClassOffset);
+        } else {
+            structured.add("next_class_offset", JsonNull.INSTANCE);
         }
         structured.add("matches", matches);
         structured.addProperty("failed_classes_total", failedClassesTotal);
@@ -230,10 +254,14 @@ public final class SearchCodeTool implements McpTool {
         }
 
         return McpTool.successResult(
-                String.format("Scanned %d class(es); returned %d matching line(s)%s.",
+                String.format("Scanned %d/%d candidate class(es) from class_offset=%d; returned %d matching line(s)%s.",
                         scannedClasses,
+                        totalCandidateClasses,
+                        classOffset,
                         matches.size(),
-                        budgetExhausted ? " (max_scanned_classes reached)" : (hasMore ? " (has_more=true)" : "")),
+                        budgetExhausted
+                                ? " (max_scanned_classes reached; resume with class_offset=" + nextClassOffset + ")"
+                                : (hasMoreMatches ? " (has_more=true; resume with offset=" + nextOffset + ")" : "")),
                 structured
         );
     }

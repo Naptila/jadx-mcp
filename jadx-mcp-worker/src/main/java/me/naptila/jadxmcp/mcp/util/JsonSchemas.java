@@ -92,6 +92,13 @@ public final class JsonSchemas {
         return prop;
     }
 
+    public static JsonObject optionalBoolean(String description) {
+        JsonObject prop = new JsonObject();
+        prop.addProperty("type", "boolean");
+        prop.addProperty("description", description);
+        return prop;
+    }
+
     private static String appendOnce(String description, String marker, String suffix) {
         String base = description == null ? "" : description.strip();
         if (base.contains(marker)) {

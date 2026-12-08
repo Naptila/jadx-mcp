@@ -3,6 +3,7 @@ package me.naptila.jadxmcp.mcp.tools;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import jadx.api.JadxDecompiler;
+import jadx.api.ResourceType;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.tools.ResourceSupport.VirtualResourceEntry;
@@ -13,6 +14,7 @@ import me.naptila.jadxmcp.mcp.util.ToolErrors;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,6 +34,7 @@ public final class ListResourcesTool implements McpTool {
             "offset",
             "limit"
     );
+    private static final Set<String> VALID_RESOURCE_TYPES = buildValidResourceTypes();
 
     private final JadxSessionContext session;
 
@@ -68,6 +71,11 @@ public final class ListResourcesTool implements McpTool {
         boolean regex = ToolArguments.bool(arguments, "regex", false);
         String typeFilter = ToolArguments.optionalString(arguments, "type_filter");
         String normalizedType = typeFilter != null ? typeFilter.trim().toUpperCase(Locale.ROOT) : null;
+        if (normalizedType != null && !VALID_RESOURCE_TYPES.contains(normalizedType)) {
+            throw new IllegalArgumentException(
+                    "type_filter must be one of: " + String.join(", ", VALID_RESOURCE_TYPES)
+            );
+        }
         boolean expandArsc = ToolArguments.bool(arguments, "expand_arsc", true);
         int offset = ToolArguments.integer(arguments, "offset", 0, 0, 1_000_000);
         int limit = ToolArguments.integer(arguments, "limit", 200, 1, 2000);
@@ -130,5 +138,14 @@ public final class ListResourcesTool implements McpTool {
                 String.format("Returned %d of %d matching resources.", slice.size(), total),
                 structured
         );
+    }
+
+    private static Set<String> buildValidResourceTypes() {
+        Set<String> types = new LinkedHashSet<>();
+        for (ResourceType rt : ResourceType.values()) {
+            types.add(rt.name());
+        }
+        types.add("ARSC_SUBFILE");
+        return Set.copyOf(types);
     }
 }
