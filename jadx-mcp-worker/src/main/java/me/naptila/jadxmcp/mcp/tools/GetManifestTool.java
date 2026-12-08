@@ -37,7 +37,7 @@ import java.util.Set;
  * application flags, exported components, and owner-scoped {@code <meta-data>} entries.
  */
 public final class GetManifestTool implements McpTool {
-    private static final int DEFAULT_MANIFEST_MAX_CHARS = 100_000;
+    private static final int DEFAULT_MANIFEST_MAX_CHARS = 60_000;
     private static final Set<String> ALLOWED_ARGS = Set.of(
             "include_xml",
             "start_line",

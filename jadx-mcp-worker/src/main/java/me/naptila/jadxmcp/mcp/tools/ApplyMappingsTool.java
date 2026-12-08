@@ -129,6 +129,11 @@ public final class ApplyMappingsTool implements McpTool {
                 if (detectedFormat == null) {
                     return ToolErrors.error("unknown_mapping_format", "Could not auto-detect mapping format; specify format explicitly.");
                 }
+            } else {
+                String headerError = validateExplicitFormatHeader(rawContent, detectedFormat);
+                if (headerError != null) {
+                    return ToolErrors.error("mapping_parse_failed", headerError);
+                }
             }
             MappingReader.read(new StringReader(rawContent), detectedFormat, tree);
         } catch (Exception ex) {
@@ -322,25 +327,86 @@ public final class ApplyMappingsTool implements McpTool {
         return McpTool.successResult(summary, structured);
     }
 
+    private static String validateExplicitFormatHeader(String rawContent, MappingFormat format) {
+        String firstLine = null;
+        for (String line : rawContent.split("\r?\n")) {
+            String trimmed = line.strip();
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                firstLine = trimmed;
+                break;
+            }
+        }
+        if (firstLine == null) {
+            return "Mapping input is empty.";
+        }
+        if (format == MappingFormat.TSRG_2_FILE && !firstLine.startsWith("tsrg2 ")) {
+            return "Invalid TSRG v2 header: expected first line to start with 'tsrg2 <srcNs> <dstNs...>'.";
+        }
+        if (format == MappingFormat.TINY_2_FILE && !firstLine.startsWith("tiny\t2\t")) {
+            return "Invalid Tiny v2 header: expected first line to start with 'tiny\\t2\\t'.";
+        }
+        if (format == MappingFormat.TINY_FILE && !firstLine.startsWith("v1\t")) {
+            return "Invalid Tiny v1 header: expected first line to start with 'v1\\t'.";
+        }
+        return null;
+    }
+
     private static boolean hasAnyMappedDestination(MemoryMappingTree tree) {
+        boolean foundValid = false;
         for (MappingTree.ClassMapping cls : tree.getClasses()) {
             String src = cls.getSrcName();
             String dst = cls.getDstName(0);
-            if (src != null && !src.isBlank() && dst != null && !dst.isBlank()) {
-                return true;
+            if (!isValidInternalSymbol(src, true) || (dst != null && !dst.isBlank() && !isValidInternalSymbol(dst, true))) {
+                return false;
+            }
+            if (dst != null && !dst.isBlank()) {
+                foundValid = true;
             }
             for (MappingTree.FieldMapping fld : cls.getFields()) {
-                if (fld.getSrcName() != null && fld.getDstName(0) != null && !fld.getDstName(0).isBlank()) {
-                    return true;
+                String fSrc = fld.getSrcName();
+                String fDst = fld.getDstName(0);
+                if (!isValidInternalSymbol(fSrc, false) || (fDst != null && !fDst.isBlank() && !isValidInternalSymbol(fDst, false))) {
+                    return false;
+                }
+                if (fDst != null && !fDst.isBlank()) {
+                    foundValid = true;
                 }
             }
             for (MappingTree.MethodMapping mth : cls.getMethods()) {
-                if (mth.getSrcName() != null && mth.getDstName(0) != null && !mth.getDstName(0).isBlank()) {
-                    return true;
+                String mSrc = mth.getSrcName();
+                String mDst = mth.getDstName(0);
+                if (!isValidMethodSymbol(mSrc) || (mDst != null && !mDst.isBlank() && !isValidMethodSymbol(mDst))) {
+                    return false;
+                }
+                if (mDst != null && !mDst.isBlank()) {
+                    foundValid = true;
                 }
             }
         }
-        return false;
+        return foundValid;
+    }
+
+    private static boolean isValidInternalSymbol(String name, boolean allowSlash) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (Character.isWhitespace(c) || c == '(' || c == ')' || c == ';' || c == '[') {
+                return false;
+            }
+            if (!allowSlash && (c == '/' || c == '.')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidMethodSymbol(String name) {
+        if ("<init>".equals(name) || "<clinit>".equals(name)) {
+            return true;
+        }
+        return isValidInternalSymbol(name, false);
     }
 
     private static boolean resolveInvert(MemoryMappingTree tree,

@@ -148,15 +148,19 @@ public final class NodeLookupSupport {
     }
 
     private static boolean matchesClassNormalizedNfc(JavaClass cls, String nfcTarget) {
-        ClassInfo info = cls.getClassNode().getClassInfo();
-        for (String candidate : List.of(
+        ClassNode node = cls.getClassNode();
+        ClassInfo info = node.getClassInfo();
+        String[] candidates = new String[]{
                 cls.getFullName(),
                 cls.getRawName(),
+                node.getAlias(),
+                info.getShortName(),
                 info.makeRawFullName(),
                 info.makeAliasRawFullName(),
                 info.getAliasFullName()
-        )) {
-            if (candidate != null) {
+        };
+        for (String candidate : candidates) {
+            if (candidate != null && !candidate.isEmpty()) {
                 String candNfc = Normalizer.normalize(candidate, Normalizer.Form.NFC);
                 if (nfcTarget.equals(candNfc) || ("defpackage." + nfcTarget).equals(candNfc)) {
                     return true;

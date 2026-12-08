@@ -305,7 +305,8 @@ public final class GetClassSmaliTool implements McpTool {
                 block.append(line).append('\n');
                 // Both Dalvik Baksmali and Raung JVM assembly terminate methods with '.end method'
                 // (while Raung uses '.end stack', '.end annotation', '.end switch', '.end inner' inside bodies).
-                if (trimmed.equals(".end method") || (!Character.isWhitespace(line.charAt(0)) && trimmed.equals(".end"))) {
+                if (trimmed.equals(".end method")
+                        || (!line.isEmpty() && !Character.isWhitespace(line.charAt(0)) && trimmed.equals(".end"))) {
                     return block.toString().stripTrailing();
                 }
             }

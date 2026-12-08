@@ -616,13 +616,13 @@ public final class InspectArchiveTool implements McpTool {
             case 0x7109871a -> "apk_signature_scheme_v2";
             case 0xf05368c0 -> "apk_signature_scheme_v3";
             case 0x1b93ad61 -> "apk_signature_scheme_v31";
-            case 0x42726577 -> "verity_padding";
+            case 0x42726577, 0x42726578 -> "verity_padding";
             case 0x6dff800d -> "source_stamp_v1";
             case 0x2146444e -> "source_stamp_v2";
             case 0x504b4453 -> "dependency_info_block";
             case 0x71777777 -> "meituan_walle_channel";
             case 0x881155ff -> "tencent_vasdolly_channel";
-            case 0xff162e63 -> "netease_cps_channel";
+            case 0xff163163 -> "netease_cps_channel";
             default -> "custom_block";
         };
     }
