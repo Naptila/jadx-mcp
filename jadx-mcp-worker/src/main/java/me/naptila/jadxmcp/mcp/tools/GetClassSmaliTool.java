@@ -1,12 +1,15 @@
 package me.naptila.jadxmcp.mcp.tools;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
 import jadx.api.JavaMethod;
 import jadx.api.plugins.input.data.IClassData;
+import jadx.api.plugins.input.data.ICodeReader;
 import jadx.core.dex.info.MethodInfo;
+import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.util.ConditionalReadSupport;
@@ -21,6 +24,7 @@ import me.naptila.jadxmcp.mcp.util.SourcePagingSupport.PageSlice;
 import me.naptila.jadxmcp.mcp.util.ToolArguments;
 import me.naptila.jadxmcp.mcp.util.ToolErrors;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -164,6 +168,7 @@ public final class GetClassSmaliTool implements McpTool {
             structured.addProperty("method_short_id", matchedShortId);
             structured.addProperty("method_name", matchedDisplayMethod);
             structured.addProperty("raw_method_name", matchedRawMethod);
+            populateMethodOffsetMetadata(structured, cls, targetMethod.getMethodNode());
         } else {
             structured.add("method_short_id", JsonNull.INSTANCE);
             structured.add("method_name", JsonNull.INSTANCE);
@@ -213,6 +218,60 @@ public final class GetClassSmaliTool implements McpTool {
         return "dalvik_smali";
     }
 
+    private void populateMethodOffsetMetadata(JsonObject structured, JavaClass cls, MethodNode mthNode) {
+        if (mthNode == null || mthNode.isNoCode()) {
+            structured.add("max_insn_offset", JsonNull.INSTANCE);
+            return;
+        }
+        ICodeReader reader = mthNode.getCodeReader();
+        if (reader == null) {
+            structured.add("max_insn_offset", JsonNull.INSTANCE);
+            return;
+        }
+        int unitsCount = reader.getUnitsCount();
+        if (unitsCount > 0) {
+            structured.addProperty("code_units_count", unitsCount);
+        }
+        if (session.getPoisonClass(cls.getRawName()) != null) {
+            structured.add("max_insn_offset", JsonNull.INSTANCE);
+            return;
+        }
+        List<Integer> offsets = new ArrayList<>();
+        int[] maxOffset = {-1};
+        int[] totalInsns = {0};
+        try {
+            reader.copy().visitInstructions(insn -> {
+                if (insn != null) {
+                    int off = insn.getOffset();
+                    if (off >= 0) {
+                        totalInsns[0]++;
+                        if (off > maxOffset[0]) {
+                            maxOffset[0] = off;
+                        }
+                        if (offsets.size() < 128) {
+                            offsets.add(off);
+                        }
+                    }
+                }
+            });
+            if (maxOffset[0] >= 0) {
+                structured.addProperty("insn_count", totalInsns[0]);
+                structured.addProperty("max_insn_offset", maxOffset[0]);
+                JsonArray arr = new JsonArray();
+                for (Integer off : offsets) {
+                    arr.add(off);
+                }
+                structured.add("insn_offsets", arr);
+                structured.addProperty("insn_offsets_truncated", totalInsns[0] > offsets.size());
+            } else {
+                structured.add("max_insn_offset", JsonNull.INSTANCE);
+            }
+        } catch (Throwable ignored) {
+            // Bytecode offset enumeration is best-effort (e.g. METHOD_HANDLE decoder edge cases).
+            structured.add("max_insn_offset", JsonNull.INSTANCE);
+        }
+    }
+
     private static String extractMethodBlock(String disassembly,
                                              String rawMethodName,
                                              String shortId,
@@ -224,7 +283,6 @@ public final class GetClassSmaliTool implements McpTool {
         String[] lines = disassembly.split("\r?\n");
         StringBuilder block = new StringBuilder();
         boolean capturing = false;
-        int nestedDirectives = 0;
 
         for (String line : lines) {
             String trimmed = line.trim();
@@ -235,27 +293,23 @@ public final class GetClassSmaliTool implements McpTool {
                         || (!descriptor.isEmpty() && (trimmed.endsWith(" " + spacedHeaderSuffix)
                         || trimmed.contains(" " + spacedHeaderSuffix + " "))))) {
                     capturing = true;
-                    nestedDirectives = 0;
                     block.append(line).append('\n');
                 }
             } else {
+                // Guard against malformed blocks missing '.end method' before the next top-level member directive.
+                if (!line.isEmpty()
+                        && !Character.isWhitespace(line.charAt(0))
+                        && (trimmed.startsWith(".method ") || trimmed.startsWith(".field "))) {
+                    return block.toString().stripTrailing();
+                }
                 block.append(line).append('\n');
-                if ("jvm_bytecode".equals(dialect)) {
-                    if (trimmed.startsWith(".annotation") || trimmed.startsWith(".inner") || trimmed.startsWith(".switch")) {
-                        nestedDirectives++;
-                    } else if (trimmed.equals(".end") || trimmed.startsWith(".end ")) {
-                        if (trimmed.equals(".end method") || nestedDirectives == 0) {
-                            return block.toString().stripTrailing();
-                        }
-                        nestedDirectives--;
-                    }
-                } else {
-                    if (trimmed.equals(".end method")) {
-                        return block.toString().stripTrailing();
-                    }
+                // Both Dalvik Baksmali and Raung JVM assembly terminate methods with '.end method'
+                // (while Raung uses '.end stack', '.end annotation', '.end switch', '.end inner' inside bodies).
+                if (trimmed.equals(".end method") || (!Character.isWhitespace(line.charAt(0)) && trimmed.equals(".end"))) {
+                    return block.toString().stripTrailing();
                 }
             }
         }
-        return null;
+        return capturing ? block.toString().stripTrailing() : null;
     }
 }

@@ -9,7 +9,10 @@ import jadx.api.JavaClass;
 import jadx.api.JavaField;
 import jadx.api.JavaMethod;
 import jadx.api.JavaNode;
+import jadx.api.metadata.ICodeAnnotation;
+import jadx.api.metadata.annotations.NodeDeclareRef;
 import jadx.core.dex.info.MethodInfo;
+import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.DecompileOutcome;
@@ -227,15 +230,25 @@ public final class GetXrefsTool implements McpTool {
         structured.addProperty("limit", limit);
         structured.addProperty("calls_self", method.callsSelf());
 
-        JsonArray overrides = new JsonArray();
+        List<JavaMethod> allOverrides = new ArrayList<>();
         for (JavaMethod ov : method.getOverrideRelatedMethods()) {
             if (!ov.equals(method)) {
-                overrides.add(NodeLookupSupport.describeNode(ov));
+                allOverrides.add(ov);
             }
         }
+        int ovTotal = allOverrides.size();
+        int ovEnd = Math.min(ovTotal, offset + limit);
+        List<JavaMethod> ovSlice = offset < ovTotal ? allOverrides.subList(offset, ovEnd) : List.of();
+        boolean ovMore = ovEnd < ovTotal;
+        JsonArray overrides = new JsonArray();
+        for (JavaMethod ov : ovSlice) {
+            overrides.add(NodeLookupSupport.describeNode(ov));
+        }
         structured.add("override_related_methods", overrides);
+        structured.addProperty("override_related_total", ovTotal);
+        structured.addProperty("override_related_has_more", ovMore);
 
-        boolean anyHasMore = false;
+        boolean anyHasMore = ovMore;
         Integer minNextOffset = null;
         int callerReturned = 0;
         int callerTotal = 0;
@@ -319,7 +332,7 @@ public final class GetXrefsTool implements McpTool {
                         callerTotal,
                         calleeReturned,
                         calleeTotal,
-                        overrides.size(),
+                        ovTotal,
                         anyHasMore ? " (truncated=true)" : ""),
                 structured
         );
@@ -458,9 +471,15 @@ public final class GetXrefsTool implements McpTool {
                 return lines;
             }
             String code = codeInfo.getCodeStr();
+            int[] scopeBounds = referencingNode instanceof JavaMethod refMth
+                    ? locateMethodCharBounds(codeInfo, code, refMth)
+                    : null;
             Set<Integer> uniqueLines = new LinkedHashSet<>();
             for (Integer pos : positions) {
                 if (pos == null || pos < 0) {
+                    continue;
+                }
+                if (scopeBounds != null && (pos < scopeBounds[0] || pos > scopeBounds[1])) {
                     continue;
                 }
                 Integer mapped = topClass.getSourceLine(pos);
@@ -475,6 +494,41 @@ public final class GetXrefsTool implements McpTool {
             // Line lookup is best-effort.
         }
         return lines;
+    }
+
+    private static int[] locateMethodCharBounds(ICodeInfo codeInfo, String code, JavaMethod refMethod) {
+        if (codeInfo == null || code == null || code.isEmpty() || refMethod == null) {
+            return null;
+        }
+        MethodNode mthNode = refMethod.getMethodNode();
+        String targetRawCls = refMethod.getDeclaringClass().getRawName();
+        String targetShortId = mthNode.getMethodInfo().getShortId();
+        Integer declPos = null;
+        for (Map.Entry<Integer, ICodeAnnotation> entry : DecompileMethodTool.ascendingMetadataEntries(codeInfo.getCodeMetadata())) {
+            int pos = entry.getKey();
+            if (pos < 0 || pos >= code.length()) {
+                continue;
+            }
+            if (entry.getValue() instanceof NodeDeclareRef declRef
+                    && declRef.getNode() instanceof MethodNode mn
+                    && targetShortId.equals(mn.getMethodInfo().getShortId())
+                    && targetRawCls.equals(mn.getParentClass().getRawName())) {
+                declPos = pos;
+                break;
+            }
+        }
+        if (declPos == null) {
+            int rawPos = mthNode.getDefPosition();
+            if (rawPos > 0 && rawPos < code.length()) {
+                declPos = rawPos;
+            }
+        }
+        if (declPos == null) {
+            return null;
+        }
+        int lineStart = code.lastIndexOf('\n', Math.max(0, declPos - 1)) + 1;
+        int endPos = DecompileMethodTool.sliceEndByBraces(code, declPos);
+        return new int[]{lineStart, Math.max(lineStart, endPos)};
     }
 
     private record EdgePage(JsonArray items, int totalAvailable, boolean hasMore, Integer nextOffset) {}

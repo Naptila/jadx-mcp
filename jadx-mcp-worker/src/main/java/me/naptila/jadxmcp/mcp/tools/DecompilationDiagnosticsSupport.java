@@ -19,6 +19,7 @@ import java.util.regex.Pattern;
  * Extracts structured pass, instruction-offset, and exception diagnostics from JADX AST nodes and output markers.
  */
 final class DecompilationDiagnosticsSupport {
+    private static final int MAX_DIAGNOSTIC_ITEMS = 25;
     private static final Pattern PASS_PATTERN = Pattern.compile("in pass:\\s*([A-Za-z0-9_$]+)");
     private static final Pattern INSN_OFFSET_PATTERN = Pattern.compile("(0x[0-9A-Fa-f]{2,8})");
     private static final Pattern INLINE_DIAG_PATTERN = Pattern.compile(
@@ -46,8 +47,10 @@ final class DecompilationDiagnosticsSupport {
                     String cause = formatCause(err.getCause());
                     String combined = msg + (cause != null ? " | " + cause : "");
                     if (dedup.add("ERR:" + combined)) {
-                        items.add(buildItem("ERROR", msg, cause, combined));
                         errorCount++;
+                        if (items.size() < MAX_DIAGNOSTIC_ITEMS) {
+                            items.add(buildItem("ERROR", msg, cause, combined));
+                        }
                     }
                 }
             }
@@ -63,11 +66,13 @@ final class DecompilationDiagnosticsSupport {
                         }
                         String level = clean.contains("ERROR") ? "ERROR" : "WARN";
                         if (dedup.add(level + ":" + clean)) {
-                            items.add(buildItem(level, clean, extractInlineCause(clean), clean));
                             if ("ERROR".equals(level)) {
                                 errorCount++;
                             } else {
                                 warnCount++;
+                            }
+                            if (items.size() < MAX_DIAGNOSTIC_ITEMS) {
+                                items.add(buildItem(level, clean, extractInlineCause(clean), clean));
                             }
                         }
                     }
@@ -84,13 +89,15 @@ final class DecompilationDiagnosticsSupport {
                 if (body.isEmpty()) {
                     continue;
                 }
-                if ("ERROR".equals(level)) {
-                    errorCount++;
-                } else {
-                    warnCount++;
-                }
-                if (items.size() < 25 && dedup.add(level + ":" + body)) {
-                    items.add(buildItem(level, body, extractInlineCause(body), body));
+                if (dedup.add(level + ":" + body)) {
+                    if ("ERROR".equals(level)) {
+                        errorCount++;
+                    } else {
+                        warnCount++;
+                    }
+                    if (items.size() < MAX_DIAGNOSTIC_ITEMS) {
+                        items.add(buildItem(level, body, extractInlineCause(body), body));
+                    }
                 }
             }
         }
@@ -101,7 +108,7 @@ final class DecompilationDiagnosticsSupport {
                         || emittedSource.contains("Failed to decode insn:")
         );
 
-        return new DiagnosticsSummary(items, errorCount, warnCount, hasStubMarkers);
+        return new DiagnosticsSummary(items, errorCount, warnCount, dedup.size() > items.size(), hasStubMarkers);
     }
 
     private static JsonObject buildItem(String level, String message, String cause, String searchCorpus) {
@@ -198,6 +205,7 @@ final class DecompilationDiagnosticsSupport {
             JsonArray diagnostics,
             int errorCount,
             int warningCount,
+            boolean diagnosticsTruncated,
             boolean hasStubOrSkippedDump
     ) {
         boolean hasFailures() {

@@ -1,12 +1,20 @@
 package me.naptila.jadxmcp.mcp.tools;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import jadx.api.JadxDecompiler;
 import jadx.api.ResourceFile;
 import jadx.api.ResourceType;
+import jadx.core.dex.attributes.AType;
+import jadx.core.dex.attributes.IAttributeNode;
+import jadx.core.dex.attributes.nodes.JadxError;
+import jadx.core.dex.nodes.ClassNode;
+import jadx.core.dex.nodes.MethodNode;
+import jadx.core.utils.ErrorsCounter;
 import me.naptila.jadxmcp.mcp.JadxRuntimeInfo;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
+import me.naptila.jadxmcp.mcp.JadxSessionContext.PoisonClassRecord;
 import me.naptila.jadxmcp.mcp.McpRequestHandler;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.internal.BoundedLruCodeCache;
@@ -16,6 +24,7 @@ import me.naptila.jadxmcp.mcp.util.ToolArguments;
 
 import java.nio.file.Path;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,12 +53,15 @@ public final class WorkspaceInfoTool implements McpTool {
 
     @Override
     public JsonObject inputSchema() {
-        return JsonSchemas.object(Map.of(), List.of());
+        Map<String, JsonObject> props = new LinkedHashMap<>();
+        props.put("include_error_nodes", JsonSchemas.bool(true, "Include a bounded sample of classes/methods with recorded JADX load or decompilation errors."));
+        return JsonSchemas.object(props, List.of());
     }
 
     @Override
     public JsonObject execute(JsonObject arguments) {
-        ToolArguments.rejectUnknown(arguments, Set.of());
+        ToolArguments.rejectUnknown(arguments, Set.of("include_error_nodes"));
+        boolean includeErrorNodes = ToolArguments.bool(arguments, "include_error_nodes", true);
         JadxDecompiler decompiler = session.requireDecompiler();
 
         int topClassCount = decompiler.getClasses().size();
@@ -104,6 +116,9 @@ public final class WorkspaceInfoTool implements McpTool {
         structured.addProperty("cumulative_decompiler_errors", errorsCount);
         structured.addProperty("cumulative_decompiler_warnings", warningsCount);
         structured.addProperty("counter_scope", "cumulative_across_visited_passes_and_mode_overrides");
+        if (includeErrorNodes) {
+            appendErrorInventory(structured, decompiler);
+        }
         structured.addProperty("rename_count", renameCount);
         structured.addProperty("comment_count", commentCount);
         structured.addProperty("dirty", session.isDirty());
@@ -129,5 +144,65 @@ public final class WorkspaceInfoTool implements McpTool {
                 commentCount
         );
         return McpTool.successResult(summary, structured);
+    }
+
+    private void appendErrorInventory(JsonObject structured, JadxDecompiler decompiler) {
+        JsonArray errorNodesArr = new JsonArray();
+        int totalErrorNodes = 0;
+        try {
+            ErrorsCounter counter = decompiler.getRoot().getErrorsCounter();
+            Set<IAttributeNode> errNodes = counter != null ? counter.getErrorNodes() : Set.of();
+            totalErrorNodes = errNodes != null ? errNodes.size() : 0;
+            if (errNodes != null) {
+                for (IAttributeNode node : errNodes) {
+                    if (errorNodesArr.size() >= 25) {
+                        break;
+                    }
+                    JsonObject item = new JsonObject();
+                    if (node instanceof MethodNode mth) {
+                        item.addProperty("kind", "method");
+                        item.addProperty("class_name", mth.getParentClass().getFullName());
+                        item.addProperty("raw_class_name", mth.getParentClass().getRawName());
+                        item.addProperty("method_short_id", mth.getMethodInfo().getShortId());
+                    } else if (node instanceof ClassNode cls) {
+                        item.addProperty("kind", "class");
+                        item.addProperty("class_name", cls.getFullName());
+                        item.addProperty("raw_class_name", cls.getRawName());
+                        item.add("method_short_id", JsonNull.INSTANCE);
+                    } else {
+                        item.addProperty("kind", "node");
+                        item.addProperty("node", String.valueOf(node));
+                    }
+                    List<JadxError> errs = node.getAll(AType.JADX_ERROR);
+                    if (errs != null && !errs.isEmpty() && errs.getFirst() != null) {
+                        JadxError first = errs.getFirst();
+                        String msg = first.getError() != null ? first.getError() : "";
+                        if (first.getCause() != null && first.getCause().getMessage() != null) {
+                            msg = msg + " (" + first.getCause().getClass().getSimpleName() + ": "
+                                    + first.getCause().getMessage() + ")";
+                        }
+                        item.addProperty("error", msg.length() <= 300 ? msg : msg.substring(0, 300));
+                    }
+                    errorNodesArr.add(item);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort error inventory extraction.
+        }
+        structured.addProperty("error_node_count", totalErrorNodes);
+        structured.add("error_nodes_sample", errorNodesArr);
+        structured.addProperty("error_nodes_truncated", totalErrorNodes > errorNodesArr.size());
+
+        Map<String, PoisonClassRecord> poisonMap = session.poisonClasses();
+        JsonArray poisonArr = new JsonArray();
+        for (PoisonClassRecord rec : poisonMap.values()) {
+            JsonObject p = new JsonObject();
+            p.addProperty("class_name", rec.displayClassName());
+            p.addProperty("raw_class_name", rec.rawClassName());
+            p.addProperty("failure_kind", rec.failureKind());
+            p.addProperty("reason", rec.reason());
+            poisonArr.add(p);
+        }
+        structured.add("poison_classes", poisonArr);
     }
 }

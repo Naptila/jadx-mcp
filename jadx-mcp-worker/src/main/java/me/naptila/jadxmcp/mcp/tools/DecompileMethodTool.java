@@ -7,6 +7,9 @@ import jadx.api.ICodeInfo;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
 import jadx.api.JavaMethod;
+import jadx.api.data.ICodeComment;
+import jadx.api.data.IJavaCodeRef;
+import jadx.api.data.IJavaNodeRef;
 import jadx.api.metadata.ICodeAnnotation;
 import jadx.api.metadata.ICodeMetadata;
 import jadx.api.metadata.ICodeNodeRef;
@@ -238,7 +241,12 @@ public final class DecompileMethodTool implements McpTool {
         }
         structured.addProperty("decompilation_error_count", errorCount);
         structured.addProperty("decompilation_warning_count", diag.warningCount());
+        structured.addProperty("diagnostics_truncated", diag.diagnosticsTruncated());
         structured.add("decompilation_diagnostics", diagArray);
+        JsonArray attachedComments = collectAttachedMethodComments(cls.getRawName(), info.getShortId(), fullSnippet);
+        if (!attachedComments.isEmpty()) {
+            structured.add("attached_comments", attachedComments);
+        }
         if (fallbackHint != null) {
             structured.addProperty("fallback_mode_hint", fallbackHint);
         } else {
@@ -246,11 +254,14 @@ public final class DecompileMethodTool implements McpTool {
         }
         structured.addProperty("assembly_fallback_tool", "get_class_smali");
         SourcePagingSupport.applyMetadata(structured, page, fullSha256);
+        if (page.totalLines() > 0 && pageRequest.startLine() > page.totalLines()) {
+            structured.addProperty("start_line_out_of_range", true);
+        }
         structured.addProperty("unchanged", false);
         structured.addProperty("source", page.text());
 
         if (ConditionalReadSupport.matches(ifSha256, fullSha256)) {
-            ConditionalReadSupport.markUnchanged(structured, "source");
+            ConditionalReadSupport.markUnchanged(structured, "source", "decompilation_diagnostics");
             return McpTool.successResult(
                     String.format("Decompiled method %s#%s is unchanged (sha256=%s).",
                             cls.getFullName(), mthNode.getAlias(), fullSha256),
@@ -324,10 +335,6 @@ public final class DecompileMethodTool implements McpTool {
                         || (replacedRawCls != null && matchesMethodNode(node, replacedRawCls, replacedShortId)))) {
                     methodDeclPos = pos;
                 }
-            } else if (methodDeclPos == null
-                    && (matchesMethodNode(ann, targetRawCls, targetShortId)
-                    || (replacedRawCls != null && matchesMethodNode(ann, replacedRawCls, replacedShortId)))) {
-                methodDeclPos = pos;
             }
         }
 
@@ -372,8 +379,8 @@ public final class DecompileMethodTool implements McpTool {
         if (snippet.isBlank()) {
             return ExtractedMethod.unavailable();
         }
-        int hostStartLine = lineNumberAt(code, methodDeclPos);
-        int hostEndLine = lineNumberAt(code, Math.max(methodDeclPos, endOffset - 1));
+        int hostStartLine = lineNumberAt(code, startOffset);
+        int hostEndLine = lineNumberAt(code, Math.max(startOffset, endOffset - 1));
         return new ExtractedMethod(true, snippet, hostStartLine, hostEndLine);
     }
 
@@ -579,6 +586,34 @@ public final class DecompileMethodTool implements McpTool {
             end--;
         }
         return text.substring(0, end);
+    }
+
+    private JsonArray collectAttachedMethodComments(String rawClassName, String shortId, String emittedSnippet) {
+        JsonArray arr = new JsonArray();
+        for (ICodeComment comment : session.codeData().getComments()) {
+            IJavaNodeRef ref = comment.getNodeRef();
+            if (ref != null
+                    && ref.getType() == IJavaNodeRef.RefType.METHOD
+                    && rawClassName.equals(ref.getDeclaringClass())
+                    && shortId.equals(ref.getShortId())) {
+                JsonObject item = new JsonObject();
+                item.addProperty("comment", comment.getComment());
+                item.addProperty("style", comment.getStyle() != null ? comment.getStyle().name().toLowerCase(Locale.ROOT) : "line");
+                IJavaCodeRef codeRef = comment.getCodeRef();
+                if (codeRef != null && codeRef.getAttachType() != null && "INSN".equals(codeRef.getAttachType().name())) {
+                    item.addProperty("insn_offset", codeRef.getIndex());
+                } else {
+                    item.add("insn_offset", JsonNull.INSTANCE);
+                }
+                boolean rendered = emittedSnippet != null
+                        && comment.getComment() != null
+                        && !comment.getComment().isEmpty()
+                        && emittedSnippet.contains(comment.getComment());
+                item.addProperty("rendered_in_source", rendered);
+                arr.add(item);
+            }
+        }
+        return arr;
     }
 
     static int lineNumberAt(String code, int offset) {

@@ -7,8 +7,12 @@ import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.tools.DecompilationDiagnosticsSupport.DiagnosticsSummary;
 import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.DecompileOutcome;
+import jadx.api.ICodeInfo;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
+import jadx.api.metadata.ICodeAnnotation;
+import jadx.api.metadata.annotations.NodeDeclareRef;
+import jadx.core.dex.nodes.ClassNode;
 import me.naptila.jadxmcp.mcp.util.ConditionalReadSupport;
 import me.naptila.jadxmcp.mcp.util.Hashing;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
@@ -22,7 +26,6 @@ import me.naptila.jadxmcp.mcp.util.ToolErrors;
 
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -133,6 +136,14 @@ public final class DecompileClassTool implements McpTool {
         if (!codeHost.equals(requestedClass)) {
             structured.addProperty("code_host_class", codeHost.getFullName());
             structured.addProperty("raw_code_host_class", codeHost.getRawName());
+            int[] innerSpan = locateInnerClassLines(outcome.codeInfo(), fullSource, requestedClass.getClassNode());
+            if (innerSpan != null) {
+                structured.addProperty("inner_start_line", innerSpan[0]);
+                structured.addProperty("inner_end_line", innerSpan[1]);
+            } else {
+                structured.add("inner_start_line", JsonNull.INSTANCE);
+                structured.add("inner_end_line", JsonNull.INSTANCE);
+            }
         } else {
             structured.add("code_host_class", JsonNull.INSTANCE);
             structured.add("raw_code_host_class", JsonNull.INSTANCE);
@@ -151,6 +162,7 @@ public final class DecompileClassTool implements McpTool {
         }
         structured.addProperty("decompilation_error_count", errorCount);
         structured.addProperty("decompilation_warning_count", diag.warningCount());
+        structured.addProperty("diagnostics_truncated", diag.diagnosticsTruncated());
         structured.add("decompilation_diagnostics", diagArray);
         if (fallbackHint != null) {
             structured.addProperty("fallback_mode_hint", fallbackHint);
@@ -159,11 +171,14 @@ public final class DecompileClassTool implements McpTool {
         }
         structured.addProperty("assembly_fallback_tool", "get_class_smali");
         SourcePagingSupport.applyMetadata(structured, page, fullSha256);
+        if (page.totalLines() > 0 && pageRequest.startLine() > page.totalLines()) {
+            structured.addProperty("start_line_out_of_range", true);
+        }
         structured.addProperty("unchanged", false);
         structured.addProperty("source", page.text());
 
         if (ConditionalReadSupport.matches(ifSha256, fullSha256)) {
-            ConditionalReadSupport.markUnchanged(structured, "source");
+            ConditionalReadSupport.markUnchanged(structured, "source", "decompilation_diagnostics");
             return McpTool.successResult(
                     String.format("Decompiled source for %s is unchanged (sha256=%s).", requestedClass.getFullName(), fullSha256),
                     structured
@@ -190,6 +205,39 @@ public final class DecompileClassTool implements McpTool {
                         requestedClass.getFullName(), page.totalLines(), effectiveMode, bodyStatus, pageNote),
                 structured
         );
+    }
+
+    private static int[] locateInnerClassLines(ICodeInfo codeInfo, String code, ClassNode innerNode) {
+        if (codeInfo == null || code == null || code.isEmpty() || innerNode == null) {
+            return null;
+        }
+        String targetRaw = innerNode.getRawName();
+        Integer declPos = null;
+        for (Map.Entry<Integer, ICodeAnnotation> entry : DecompileMethodTool.ascendingMetadataEntries(codeInfo.getCodeMetadata())) {
+            int pos = entry.getKey();
+            if (pos < 0 || pos >= code.length()) {
+                continue;
+            }
+            if (entry.getValue() instanceof NodeDeclareRef declRef
+                    && declRef.getNode() instanceof ClassNode cn
+                    && targetRaw.equals(cn.getRawName())) {
+                declPos = pos;
+                break;
+            }
+        }
+        if (declPos == null) {
+            int rawPos = innerNode.getDefPosition();
+            if (rawPos > 0 && rawPos < code.length()) {
+                declPos = rawPos;
+            }
+        }
+        if (declPos == null) {
+            return null;
+        }
+        int endPos = DecompileMethodTool.sliceEndByBraces(code, declPos);
+        int startLine = DecompileMethodTool.lineNumberAt(code, declPos);
+        int endLine = DecompileMethodTool.lineNumberAt(code, Math.max(declPos, endPos - 1));
+        return new int[]{startLine, endLine};
     }
 
     static JavaClass resolveCodeHost(JavaClass cls) {

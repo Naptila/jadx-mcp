@@ -32,6 +32,25 @@ public final class ConditionalReadSupport {
         for (String field : omittedFields) {
             target.remove(field);
         }
+        target.remove("page_sha256");
+        if (target.has("returned_lines")) {
+            target.addProperty("returned_lines", 0);
+        }
+        if (target.has("returned_chars")) {
+            target.addProperty("returned_chars", 0);
+        }
+        if (target.has("end_line")) {
+            target.addProperty("end_line", 0);
+        }
+        if (target.has("has_more")) {
+            target.addProperty("has_more", false);
+        }
+        if (target.has("truncated")) {
+            target.addProperty("truncated", false);
+        }
+        if (target.has("next_line")) {
+            target.add("next_line", com.google.gson.JsonNull.INSTANCE);
+        }
         target.addProperty("unchanged", true);
     }
 

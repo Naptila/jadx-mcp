@@ -5,19 +5,19 @@ import com.google.gson.JsonObject;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
-import java.lang.management.MemoryPoolMXBean;
-import java.lang.management.MemoryType;
 import java.lang.management.MemoryUsage;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Samples JVM heap, peak heap, metaspace, and OS process RSS / high-water mark (VmHWM).
+ * Samples JVM heap, monotonic observed peak heap, metaspace, and OS process RSS / high-water mark (VmHWM).
  */
 public final class WorkerMemoryTelemetry {
     private static final Path PROC_SELF_STATUS = Path.of("/proc/self/status");
+    private static final AtomicLong OBSERVED_PEAK_HEAP_USED = new AtomicLong(0L);
 
     private WorkerMemoryTelemetry() {
     }
@@ -29,20 +29,18 @@ public final class WorkerMemoryTelemetry {
             MemoryUsage heap = mxBean.getHeapMemoryUsage();
             MemoryUsage nonHeap = mxBean.getNonHeapMemoryUsage();
 
-            long peakHeapUsed = 0L;
-            for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
-                if (pool.getType() == MemoryType.HEAP) {
-                    MemoryUsage peak = pool.getPeakUsage();
-                    if (peak != null && peak.getUsed() > 0) {
-                        peakHeapUsed += peak.getUsed();
-                    }
-                }
+            long heapUsed = Math.max(0L, heap.getUsed());
+            long heapCommitted = Math.max(0L, heap.getCommitted());
+            long heapMax = heap.getMax();
+            long peakHeapUsed = OBSERVED_PEAK_HEAP_USED.accumulateAndGet(heapUsed, Math::max);
+            if (heapMax > 0 && peakHeapUsed > heapMax) {
+                peakHeapUsed = heapMax;
             }
 
-            mem.addProperty("heap_used_bytes", Math.max(0L, heap.getUsed()));
-            mem.addProperty("heap_committed_bytes", Math.max(0L, heap.getCommitted()));
-            addNullableLong(mem, "heap_max_bytes", heap.getMax() > 0 ? heap.getMax() : null);
-            mem.addProperty("heap_peak_used_bytes", Math.max(heap.getUsed(), peakHeapUsed));
+            mem.addProperty("heap_used_bytes", heapUsed);
+            mem.addProperty("heap_committed_bytes", heapCommitted);
+            addNullableLong(mem, "heap_max_bytes", heapMax > 0 ? heapMax : null);
+            mem.addProperty("heap_peak_used_bytes", peakHeapUsed);
             mem.addProperty("non_heap_used_bytes", Math.max(0L, nonHeap.getUsed()));
             mem.addProperty("non_heap_committed_bytes", Math.max(0L, nonHeap.getCommitted()));
         } catch (RuntimeException ignored) {
