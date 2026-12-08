@@ -11,6 +11,7 @@ import jadx.api.data.ICodeRename;
 import jadx.api.data.IJavaCodeRef;
 import jadx.api.data.IJavaNodeRef;
 import jadx.api.data.impl.JadxCodeData;
+import jadx.core.dex.attributes.AType;
 import jadx.gui.settings.data.ProjectData;
 import me.naptila.jadxmcp.mcp.internal.AtomicFileInstaller;
 import me.naptila.jadxmcp.mcp.internal.BoundedLruCodeCache;
@@ -218,32 +219,96 @@ public final class JadxSessionContext implements AutoCloseable {
     }
 
     /**
+     * Atomically applies a batch of rename upserts and removals, runs an optional pre-reload alias reset action,
+     * reloads JADX code-data once, and evicts affected {@code ICodeCache} entries without {@code deepUnload()}.
+     */
+    public int applyRenameBatch(Collection<ICodeRename> upserts,
+                                Collection<IJavaNodeRef> removals,
+                                Runnable preReloadResetAction,
+                                Collection<JavaClass> affectedClasses) {
+        Set<RenameKey> removalKeys = new LinkedHashSet<>();
+        if (removals != null) {
+            for (IJavaNodeRef ref : removals) {
+                if (ref != null) {
+                    removalKeys.add(RenameKey.of(ref, null));
+                }
+            }
+        }
+
+        Map<RenameKey, ICodeRename> merged = new LinkedHashMap<>();
+        for (ICodeRename existing : codeData.getRenames()) {
+            RenameKey key = RenameKey.of(existing.getNodeRef(), existing.getCodeRef());
+            if (!removalKeys.contains(key)) {
+                merged.put(key, existing);
+            }
+        }
+
+        int changes = removalKeys.isEmpty() ? 0 : (codeData.getRenames().size() - merged.size());
+        if (upserts != null) {
+            for (ICodeRename item : upserts) {
+                if (item == null) {
+                    continue;
+                }
+                RenameKey key = RenameKey.of(item.getNodeRef(), item.getCodeRef());
+                if (item.getNewName() == null || item.getNewName().isBlank()) {
+                    if (merged.remove(key) != null) {
+                        changes++;
+                    }
+                } else {
+                    ICodeRename previous = merged.put(key, item);
+                    if (previous == null || !item.getNewName().equals(previous.getNewName())) {
+                        changes++;
+                    }
+                }
+            }
+        }
+
+        codeData.setRenames(new ArrayList<>(merged.values()));
+        if (preReloadResetAction != null) {
+            preReloadResetAction.run();
+        }
+        reloadCodeDataAndEvict(affectedClasses);
+        dirty.set(true);
+        return changes;
+    }
+
+    /**
      * Upserts or removes a node rename, refreshes JADX code data, and evicts affected code caches.
      */
     public void upsertRename(ICodeRename rename, Collection<JavaClass> affectedClasses) {
         Objects.requireNonNull(rename, "rename");
-        List<ICodeRename> updated = new ArrayList<>();
-        RenameKey targetKey = RenameKey.of(rename.getNodeRef(), rename.getCodeRef());
-        for (ICodeRename existing : codeData.getRenames()) {
-            if (!RenameKey.of(existing.getNodeRef(), existing.getCodeRef()).equals(targetKey)) {
-                updated.add(existing);
-            }
+        if (rename.getNewName() == null || rename.getNewName().isBlank()) {
+            applyRenameBatch(List.of(), List.of(rename.getNodeRef()), null, affectedClasses);
+        } else {
+            applyRenameBatch(List.of(rename), List.of(), null, affectedClasses);
         }
-        if (rename.getNewName() != null && !rename.getNewName().isBlank()) {
-            updated.add(rename);
-        }
-        codeData.setRenames(updated);
-        reloadCodeDataAndEvict(affectedClasses);
-        dirty.set(true);
     }
 
     /**
      * Replaces or merges multiple renames in one batch and refreshes JADX code data once.
      */
     public int mergeRenames(Collection<ICodeRename> incoming) {
+        return mergeRenames(incoming, List.of());
+    }
+
+    public int mergeRenames(Collection<ICodeRename> incoming, Collection<IJavaNodeRef> staleRemovals) {
+        Set<RenameKey> removalKeys = new LinkedHashSet<>();
+        if (staleRemovals != null) {
+            for (IJavaNodeRef ref : staleRemovals) {
+                if (ref != null) {
+                    removalKeys.add(RenameKey.of(ref, null));
+                }
+            }
+        }
         Map<RenameKey, ICodeRename> merged = new LinkedHashMap<>();
+        int removed = 0;
         for (ICodeRename existing : codeData.getRenames()) {
-            merged.put(RenameKey.of(existing.getNodeRef(), existing.getCodeRef()), existing);
+            RenameKey key = RenameKey.of(existing.getNodeRef(), existing.getCodeRef());
+            if (removalKeys.contains(key)) {
+                removed++;
+            } else {
+                merged.put(key, existing);
+            }
         }
         int applied = 0;
         for (ICodeRename item : incoming) {
@@ -256,7 +321,7 @@ public final class JadxSessionContext implements AutoCloseable {
                 applied++;
             }
         }
-        if (applied > 0) {
+        if (applied > 0 || removed > 0) {
             codeData.setRenames(new ArrayList<>(merged.values()));
             reloadCodeDataAndEvict(null);
             dirty.set(true);
@@ -300,44 +365,67 @@ public final class JadxSessionContext implements AutoCloseable {
 
     public void reloadCodeDataAndEvict(Collection<JavaClass> directClasses) {
         JadxDecompiler current = requireDecompiler();
+
+        Set<JavaClass> topTargets = null;
+        Set<String> preReloadNames = new LinkedHashSet<>();
+        if (directClasses != null && !directClasses.isEmpty()) {
+            topTargets = new LinkedHashSet<>();
+            for (JavaClass cls : directClasses) {
+                if (cls == null) {
+                    continue;
+                }
+                JavaClass top = cls.getTopParentClass();
+                if (top != null && topTargets.add(top)) {
+                    preReloadNames.add(top.getFullName());
+                    preReloadNames.add(top.getRawName());
+                }
+                for (JavaNode useNode : cls.getUseIn()) {
+                    JavaClass useTop = useNode.getTopParentClass();
+                    if (useTop != null && topTargets.add(useTop)) {
+                        preReloadNames.add(useTop.getFullName());
+                        preReloadNames.add(useTop.getRawName());
+                    }
+                }
+            }
+        }
+
         jadxArgs.setCodeData(codeData);
         current.reloadCodeData();
 
-        if (directClasses == null || directClasses.isEmpty()) {
+        if (topTargets == null) {
             if (codeCache != null) {
                 codeCache.clear();
             }
             for (JavaClass topClass : current.getClasses()) {
-                evictTopClass(topClass);
+                evictTopClassCacheOnly(topClass);
             }
             return;
         }
 
-        Set<JavaClass> topTargets = new LinkedHashSet<>();
-        for (JavaClass cls : directClasses) {
-            if (cls == null) {
-                continue;
-            }
-            topTargets.add(cls.getTopParentClass());
-            for (JavaNode useNode : cls.getUseIn()) {
-                JavaClass useTop = useNode.getTopParentClass();
-                if (useTop != null) {
-                    topTargets.add(useTop);
-                }
+        if (codeCache != null) {
+            for (String oldKey : preReloadNames) {
+                codeCache.remove(oldKey);
             }
         }
         for (JavaClass topClass : topTargets) {
-            evictTopClass(topClass);
+            evictTopClassCacheOnly(topClass);
         }
     }
 
-    private static void evictTopClass(JavaClass topClass) {
+    /**
+     * Evicts cached {@code ICodeInfo} without calling {@code JavaClass.unload()} / {@code ClassNode.deepUnload()},
+     * preserving {@link AType#METHOD_OVERRIDE}, {@link AType#RENAME_REASON}, and {@code MethodNode} identities.
+     */
+    private void evictTopClassCacheOnly(JavaClass topClass) {
         if (topClass == null) {
             return;
         }
         try {
             topClass.getClassNode().unloadFromCache();
-            topClass.unload();
+            if (codeCache != null) {
+                codeCache.remove(topClass.getFullName());
+                codeCache.remove(topClass.getRawName());
+            }
         } catch (RuntimeException ignored) {
             // Best-effort cache eviction.
         }

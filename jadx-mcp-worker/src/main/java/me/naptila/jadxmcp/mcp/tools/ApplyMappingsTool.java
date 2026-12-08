@@ -1,5 +1,6 @@
 package me.naptila.jadxmcp.mcp.tools;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
@@ -7,6 +8,8 @@ import jadx.api.data.ICodeRename;
 import jadx.api.data.IJavaNodeRef;
 import jadx.api.data.impl.JadxCodeRename;
 import jadx.api.data.impl.JadxNodeRef;
+import jadx.core.dex.attributes.AType;
+import jadx.core.dex.attributes.nodes.MethodOverrideAttr;
 import jadx.core.dex.nodes.ClassNode;
 import jadx.core.dex.nodes.FieldNode;
 import jadx.core.dex.nodes.MethodNode;
@@ -30,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,6 +49,7 @@ public final class ApplyMappingsTool implements McpTool {
             "mapping_path",
             "format",
             "direction",
+            "propagate_overrides",
             "dry_run"
     );
     private static final Set<String> DIRECTION_MODES = Set.of("auto", "direct", "invert");
@@ -82,6 +87,7 @@ public final class ApplyMappingsTool implements McpTool {
                 "auto",
                 "Namespace direction: 'auto' automatically inverts standard ProGuard (original -> obfuscated) files when dst matches the loaded binary."
         ));
+        props.put("propagate_overrides", JsonSchemas.bool(true, "Propagate mapped method renames across their @Override dispatch hierarchy so sibling overrides stay consistent."));
         props.put("dry_run", JsonSchemas.bool(false, "Preview matched symbol counts without modifying the workspace."));
         return JsonSchemas.object(props, List.of());
     }
@@ -93,6 +99,7 @@ public final class ApplyMappingsTool implements McpTool {
         String mappingPath = ToolArguments.optionalString(arguments, "mapping_path");
         String formatAlias = ToolArguments.enumString(arguments, "format", "auto", FORMAT_ALIASES.keySet());
         String direction = ToolArguments.enumString(arguments, "direction", "auto", DIRECTION_MODES);
+        boolean propagateOverrides = ToolArguments.bool(arguments, "propagate_overrides", true);
         boolean dryRun = ToolArguments.bool(arguments, "dry_run", false);
 
         if ((mappingText == null) == (mappingPath == null)) {
@@ -131,21 +138,41 @@ public final class ApplyMappingsTool implements McpTool {
         if (tree.getDstNamespaces().isEmpty()) {
             return ToolErrors.error("mapping_empty", "Parsed mapping file has no destination namespace.");
         }
-
-        JadxDecompiler decompiler = session.requireDecompiler();
-        Map<String, JavaClass> byInternalRaw = new HashMap<>();
-        for (JavaClass cls : decompiler.getClassesWithInners()) {
-            ClassNode clsNode = cls.getClassNode();
-            byInternalRaw.put(clsNode.getRawName().replace('.', '/'), cls);
-            byInternalRaw.putIfAbsent(clsNode.getClassInfo().makeRawFullName().replace('.', '/'), cls);
+        if (!hasAnyMappedDestination(tree)) {
+            return ToolErrors.error(
+                    "mapping_parse_failed",
+                    "Parsed mapping contains zero valid destination symbol mappings; verify format and syntax."
+            );
         }
 
-        boolean inverted = resolveInvert(tree, byInternalRaw, detectedFormat, direction);
+        JadxDecompiler decompiler = session.requireDecompiler();
+        Map<String, JavaClass> byInternalLookup = new HashMap<>();
+        for (JavaClass cls : decompiler.getClassesWithInners()) {
+            ClassNode clsNode = cls.getClassNode();
+            byInternalLookup.put(clsNode.getRawName().replace('.', '/'), cls);
+            byInternalLookup.putIfAbsent(clsNode.getClassInfo().makeRawFullName().replace('.', '/'), cls);
+        }
+        for (JavaClass cls : decompiler.getClassesWithInners()) {
+            ClassNode clsNode = cls.getClassNode();
+            byInternalLookup.putIfAbsent(cls.getFullName().replace('.', '/'), cls);
+            byInternalLookup.putIfAbsent(clsNode.getClassInfo().makeAliasRawFullName().replace('.', '/'), cls);
+        }
+
+        boolean inverted = resolveInvert(tree, byInternalLookup, detectedFormat, direction);
 
         List<ICodeRename> collected = new ArrayList<>();
+        Set<IJavaNodeRef> staleOverrideRemovals = new LinkedHashSet<>();
+        record ExpectedMethodAlias(MethodNode node, String expectedAlias) {}
+        record ExpectedFieldAlias(FieldNode node, String expectedAlias) {}
+        record ExpectedClassAlias(ClassNode node, String expectedAlias) {}
+        List<ExpectedClassAlias> expectedClasses = new ArrayList<>();
+        List<ExpectedMethodAlias> expectedMethods = new ArrayList<>();
+        List<ExpectedFieldAlias> expectedFields = new ArrayList<>();
+        List<String> unmatchedSamples = new ArrayList<>();
         int matchedClasses = 0;
         int matchedFields = 0;
         int matchedMethods = 0;
+        int propagatedOverrideMethods = 0;
         int unmatchedClasses = 0;
 
         for (MappingTree.ClassMapping clsMap : tree.getClasses()) {
@@ -158,9 +185,12 @@ public final class ApplyMappingsTool implements McpTool {
                 continue;
             }
 
-            JavaClass targetCls = byInternalRaw.get(lookupInternal);
+            JavaClass targetCls = byInternalLookup.get(lookupInternal);
             if (targetCls == null) {
                 unmatchedClasses++;
+                if (unmatchedSamples.size() < 15) {
+                    unmatchedSamples.add(lookupInternal);
+                }
                 continue;
             }
             ClassNode clsNode = targetCls.getClassNode();
@@ -170,6 +200,7 @@ public final class ApplyMappingsTool implements McpTool {
                 String newClassTarget = formatClassRenameTarget(clsNode, targetInternal);
                 if (newClassTarget != null && !newClassTarget.isBlank()) {
                     collected.add(new JadxCodeRename(JadxNodeRef.forCls(targetCls), newClassTarget));
+                    expectedClasses.add(new ExpectedClassAlias(clsNode, newClassTarget));
                     matchedClasses++;
                 }
             }
@@ -189,6 +220,7 @@ public final class ApplyMappingsTool implements McpTool {
                             matchedField.getFieldInfo().getShortId()
                     );
                     collected.add(new JadxCodeRename(fldRef, targetFld));
+                    expectedFields.add(new ExpectedFieldAlias(matchedField, targetFld));
                     matchedFields++;
                 }
             }
@@ -210,39 +242,109 @@ public final class ApplyMappingsTool implements McpTool {
                             matchedMethod.getMethodInfo().getShortId()
                     );
                     collected.add(new JadxCodeRename(mthRef, targetMth));
+                    expectedMethods.add(new ExpectedMethodAlias(matchedMethod, targetMth));
                     matchedMethods++;
+
+                    MethodOverrideAttr ovAttr = matchedMethod.get(AType.METHOD_OVERRIDE);
+                    if (ovAttr != null) {
+                        for (MethodNode related : ovAttr.getRelatedMthNodes()) {
+                            if (related.equals(matchedMethod)) {
+                                continue;
+                            }
+                            JadxNodeRef relRef = new JadxNodeRef(
+                                    IJavaNodeRef.RefType.METHOD,
+                                    related.getParentClass().getRawName(),
+                                    related.getMethodInfo().getShortId()
+                            );
+                            if (propagateOverrides) {
+                                collected.add(new JadxCodeRename(relRef, targetMth));
+                                propagatedOverrideMethods++;
+                            } else {
+                                // Purge stale override entries in codeData so UserRenames HashMap iteration cannot overwrite targetMth.
+                                staleOverrideRemovals.add(relRef);
+                            }
+                        }
+                    }
                 }
             }
         }
 
         int appliedCount = 0;
+        int verifiedCount = 0;
         if (!dryRun && !collected.isEmpty()) {
-            appliedCount = session.mergeRenames(collected);
+            appliedCount = session.mergeRenames(collected, staleOverrideRemovals);
+            for (ExpectedClassAlias ec : expectedClasses) {
+                String fullOrShort = ec.node().isInner() ? ec.node().getAlias() : ec.node().getFullName();
+                if (ec.expectedAlias().equals(fullOrShort) || ec.expectedAlias().equals(ec.node().getAlias())) {
+                    verifiedCount++;
+                }
+            }
+            for (ExpectedFieldAlias ef : expectedFields) {
+                if (ef.expectedAlias().equals(ef.node().getAlias())) {
+                    verifiedCount++;
+                }
+            }
+            for (ExpectedMethodAlias em : expectedMethods) {
+                if (em.expectedAlias().equals(em.node().getAlias())) {
+                    verifiedCount++;
+                }
+            }
         }
 
         JsonObject structured = new JsonObject();
         structured.addProperty("detected_format", detectedFormat.name.toLowerCase(Locale.ROOT).replace(' ', '_'));
         structured.addProperty("direction_requested", direction);
         structured.addProperty("effective_inverted", inverted);
+        structured.addProperty("propagate_overrides", propagateOverrides);
         structured.addProperty("dry_run", dryRun);
         structured.addProperty("matched_classes", matchedClasses);
         structured.addProperty("matched_methods", matchedMethods);
+        structured.addProperty("propagated_override_methods", propagatedOverrideMethods);
         structured.addProperty("matched_fields", matchedFields);
         structured.addProperty("unmatched_classes", unmatchedClasses);
+        if (!unmatchedSamples.isEmpty()) {
+            JsonArray samplesArr = new JsonArray();
+            for (String sample : unmatchedSamples) {
+                samplesArr.add(sample);
+            }
+            structured.add("unmatched_class_samples", samplesArr);
+        }
         structured.addProperty("candidate_renames", collected.size());
         structured.addProperty("applied_renames", dryRun ? 0 : appliedCount);
-        structured.addProperty("applied", !dryRun && appliedCount > 0);
+        structured.addProperty("verified_direct_targets", dryRun ? 0 : verifiedCount);
+        structured.addProperty("applied", !dryRun && (appliedCount > 0 || verifiedCount > 0));
 
         String summary = dryRun
-                ? String.format("Dry-run matched %d class, %d method, and %d field renames (inverted=%s).",
-                        matchedClasses, matchedMethods, matchedFields, inverted)
-                : String.format("Applied %d rename change(s) (%d classes, %d methods, %d fields; inverted=%s).",
-                        appliedCount, matchedClasses, matchedMethods, matchedFields, inverted);
+                ? String.format("Dry-run matched %d class, %d method (+%d override), and %d field renames (inverted=%s).",
+                        matchedClasses, matchedMethods, propagatedOverrideMethods, matchedFields, inverted)
+                : String.format("Applied %d rename change(s) (%d classes, %d methods [+%d override], %d fields; inverted=%s).",
+                        appliedCount, matchedClasses, matchedMethods, propagatedOverrideMethods, matchedFields, inverted);
         return McpTool.successResult(summary, structured);
     }
 
+    private static boolean hasAnyMappedDestination(MemoryMappingTree tree) {
+        for (MappingTree.ClassMapping cls : tree.getClasses()) {
+            String src = cls.getSrcName();
+            String dst = cls.getDstName(0);
+            if (src != null && !src.isBlank() && dst != null && !dst.isBlank()) {
+                return true;
+            }
+            for (MappingTree.FieldMapping fld : cls.getFields()) {
+                if (fld.getSrcName() != null && fld.getDstName(0) != null && !fld.getDstName(0).isBlank()) {
+                    return true;
+                }
+            }
+            for (MappingTree.MethodMapping mth : cls.getMethods()) {
+                if (mth.getSrcName() != null && mth.getDstName(0) != null && !mth.getDstName(0).isBlank()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean resolveInvert(MemoryMappingTree tree,
-                                         Map<String, JavaClass> byInternalRaw,
+                                         Map<String, JavaClass> byInternalLookup,
                                          MappingFormat format,
                                          String direction) {
         if ("invert".equals(direction)) {
@@ -251,21 +353,63 @@ public final class ApplyMappingsTool implements McpTool {
         if ("direct".equals(direction)) {
             return false;
         }
-        int srcHits = 0;
-        int dstHits = 0;
+        int distinctSrcHits = 0;
+        int distinctDstHits = 0;
+        int srcMemberHits = 0;
+        int dstMemberHits = 0;
         for (MappingTree.ClassMapping cls : tree.getClasses()) {
-            if (cls.getSrcName() != null && byInternalRaw.containsKey(cls.getSrcName())) {
-                srcHits++;
-            }
+            String src = cls.getSrcName();
             String dst = cls.getDstName(0);
-            if (dst != null && byInternalRaw.containsKey(dst)) {
-                dstHits++;
+            boolean sameCls = src != null && src.equals(dst);
+            JavaClass srcMatch = src != null ? byInternalLookup.get(src) : null;
+            JavaClass dstMatch = dst != null ? byInternalLookup.get(dst) : null;
+            if (!sameCls) {
+                if (srcMatch != null) {
+                    distinctSrcHits++;
+                }
+                if (dstMatch != null) {
+                    distinctDstHits++;
+                }
+            }
+            JavaClass host = dstMatch != null ? dstMatch : srcMatch;
+            if (host != null) {
+                ClassNode cn = host.getClassNode();
+                for (MappingTree.FieldMapping fld : cls.getFields()) {
+                    String fSrc = fld.getSrcName();
+                    String fDst = fld.getDstName(0);
+                    if (fSrc != null && fDst != null && !fSrc.equals(fDst)) {
+                        if (matchField(cn, fSrc, fld.getSrcDesc()) != null) {
+                            srcMemberHits++;
+                        }
+                        if (matchField(cn, fDst, fld.getDstDesc(0)) != null) {
+                            dstMemberHits++;
+                        }
+                    }
+                }
+                for (MappingTree.MethodMapping mth : cls.getMethods()) {
+                    String mSrc = mth.getSrcName();
+                    String mDst = mth.getDstName(0);
+                    if (mSrc != null && mDst != null && !mSrc.equals(mDst)) {
+                        if (matchMethod(cn, mSrc, mth.getSrcDesc()) != null) {
+                            srcMemberHits++;
+                        }
+                        if (matchMethod(cn, mDst, mth.getDstDesc(0)) != null) {
+                            dstMemberHits++;
+                        }
+                    }
+                }
             }
         }
-        if (dstHits > srcHits) {
+        if (distinctDstHits > distinctSrcHits) {
             return true;
         }
-        if (srcHits > dstHits) {
+        if (distinctSrcHits > distinctDstHits) {
+            return false;
+        }
+        if (dstMemberHits > srcMemberHits) {
+            return true;
+        }
+        if (srcMemberHits > dstMemberHits) {
             return false;
         }
         return format == MappingFormat.PROGUARD_FILE;
@@ -284,44 +428,86 @@ public final class ApplyMappingsTool implements McpTool {
         return dotted;
     }
 
-    private static FieldNode matchField(ClassNode clsNode, String rawName, String descriptor) {
+    private static FieldNode matchField(ClassNode clsNode, String lookupName, String descriptor) {
         if (descriptor != null && !descriptor.isBlank()) {
-            String shortId = rawName + ":" + descriptor;
+            String shortId = lookupName + ":" + descriptor;
             FieldNode exact = clsNode.searchFieldByShortId(shortId);
             if (exact != null) {
                 return exact;
             }
-        }
-        FieldNode fallback = null;
-        for (FieldNode fld : clsNode.getFields()) {
-            if (rawName.equals(fld.getFieldInfo().getName())) {
-                if (fallback != null) {
-                    return null;
+            for (FieldNode fld : clsNode.getFields()) {
+                String rawShort = fld.getFieldInfo().getShortId();
+                int colon = rawShort.indexOf(':');
+                String fldDesc = colon >= 0 ? rawShort.substring(colon + 1) : "";
+                if (descriptor.equals(fldDesc) && lookupName.equals(fld.getAlias())) {
+                    return fld;
                 }
-                fallback = fld;
             }
         }
-        return fallback;
+        FieldNode rawFallback = null;
+        int rawMatches = 0;
+        for (FieldNode fld : clsNode.getFields()) {
+            if (lookupName.equals(fld.getFieldInfo().getName())) {
+                rawFallback = fld;
+                rawMatches++;
+            }
+        }
+        if (rawMatches == 1) {
+            return rawFallback;
+        }
+        if (rawMatches > 1) {
+            return null;
+        }
+        FieldNode aliasFallback = null;
+        int aliasMatches = 0;
+        for (FieldNode fld : clsNode.getFields()) {
+            if (lookupName.equals(fld.getAlias())) {
+                aliasFallback = fld;
+                aliasMatches++;
+            }
+        }
+        return aliasMatches == 1 ? aliasFallback : null;
     }
 
-    private static MethodNode matchMethod(ClassNode clsNode, String rawName, String descriptor) {
+    private static MethodNode matchMethod(ClassNode clsNode, String lookupName, String descriptor) {
         if (descriptor != null && !descriptor.isBlank()) {
-            String shortId = rawName + descriptor;
+            String shortId = lookupName + descriptor;
             MethodNode exact = clsNode.searchMethodByShortId(shortId);
             if (exact != null) {
                 return exact;
             }
-        }
-        MethodNode fallback = null;
-        for (MethodNode mth : clsNode.getMethods()) {
-            if (rawName.equals(mth.getMethodInfo().getName())) {
-                if (fallback != null) {
-                    return null;
+            for (MethodNode mth : clsNode.getMethods()) {
+                String rawShort = mth.getMethodInfo().getShortId();
+                int paren = rawShort.indexOf('(');
+                String mthDesc = paren >= 0 ? rawShort.substring(paren) : "";
+                if (descriptor.equals(mthDesc) && lookupName.equals(mth.getAlias())) {
+                    return mth;
                 }
-                fallback = mth;
             }
         }
-        return fallback;
+        MethodNode rawFallback = null;
+        int rawMatches = 0;
+        for (MethodNode mth : clsNode.getMethods()) {
+            if (lookupName.equals(mth.getMethodInfo().getName())) {
+                rawFallback = mth;
+                rawMatches++;
+            }
+        }
+        if (rawMatches == 1) {
+            return rawFallback;
+        }
+        if (rawMatches > 1) {
+            return null;
+        }
+        MethodNode aliasFallback = null;
+        int aliasMatches = 0;
+        for (MethodNode mth : clsNode.getMethods()) {
+            if (lookupName.equals(mth.getAlias())) {
+                aliasFallback = mth;
+                aliasMatches++;
+            }
+        }
+        return aliasMatches == 1 ? aliasFallback : null;
     }
 
     private static Map<String, MappingFormat> buildFormatMap() {

@@ -8,8 +8,12 @@ import jadx.api.JavaField;
 import jadx.api.JavaMethod;
 import jadx.api.JavaPackage;
 import jadx.api.data.ICodeRename;
+import jadx.api.data.IJavaNodeRef;
 import jadx.api.data.impl.JadxCodeRename;
 import jadx.api.data.impl.JadxNodeRef;
+import jadx.core.dex.attributes.AType;
+import jadx.core.dex.attributes.nodes.MethodOverrideAttr;
+import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
@@ -120,10 +124,14 @@ public final class RenameSymbolTool implements McpTool {
         JadxNodeRef ref = JadxNodeRef.forPkg(rawFull);
 
         if (reset) {
-            pkg.removeAlias();
-            session.upsertRename(new JadxCodeRename(ref, ""), null);
+            session.applyRenameBatch(List.of(), List.of(ref), pkg::removeAlias, null);
         } else {
-            session.upsertRename(new JadxCodeRename(ref, newName.trim().replace('/', '.')), null);
+            session.applyRenameBatch(
+                    List.of(new JadxCodeRename(ref, newName.trim().replace('/', '.'))),
+                    List.of(),
+                    null,
+                    null
+            );
         }
 
         JavaPackage refreshed = NodeLookupSupport.findPackage(decompiler, rawFull);
@@ -138,7 +146,7 @@ public final class RenameSymbolTool implements McpTool {
         structured.addProperty("workspace_mutated_in_memory", true);
 
         return McpTool.successResult(
-                String.format("Renamed package %s -> %s.", previousFull, updatedFull),
+                String.format("%s package %s -> %s.", reset ? "Reset" : "Renamed", previousFull, updatedFull),
                 structured
         );
     }
@@ -162,11 +170,23 @@ public final class RenameSymbolTool implements McpTool {
         JadxNodeRef ref = JadxNodeRef.forCls(cls);
 
         if (reset) {
-            cls.removeAlias();
-            session.upsertRename(new JadxCodeRename(ref, ""), List.of(cls));
+            session.applyRenameBatch(
+                    List.of(),
+                    List.of(ref),
+                    () -> {
+                        cls.removeAlias();
+                        cls.getClassNode().remove(AType.RENAME_REASON);
+                    },
+                    List.of(cls)
+            );
         } else {
             String normalizedTarget = newName.trim().replace('/', '.');
-            session.upsertRename(new JadxCodeRename(ref, normalizedTarget), List.of(cls));
+            session.applyRenameBatch(
+                    List.of(new JadxCodeRename(ref, normalizedTarget)),
+                    List.of(),
+                    null,
+                    List.of(cls)
+            );
         }
 
         String updatedFull = cls.getFullName();
@@ -179,7 +199,7 @@ public final class RenameSymbolTool implements McpTool {
         structured.addProperty("workspace_mutated_in_memory", true);
 
         return McpTool.successResult(
-                String.format("Renamed class %s -> %s.", previousFull, updatedFull),
+                String.format("%s class %s -> %s.", reset ? "Reset" : "Renamed", previousFull, updatedFull),
                 structured
         );
     }
@@ -230,26 +250,72 @@ public final class RenameSymbolTool implements McpTool {
         targets.add(primary);
         if (renameOverrides) {
             targets.addAll(primary.getOverrideRelatedMethods());
+            MethodOverrideAttr ovAttr = primary.getMethodNode().get(AType.METHOD_OVERRIDE);
+            if (ovAttr != null) {
+                for (MethodNode relatedNode : ovAttr.getRelatedMthNodes()) {
+                    JavaClass relCls = NodeLookupSupport.findClass(decompiler, relatedNode.getParentClass().getRawName()).javaClass();
+                    if (relCls != null) {
+                        targets.add(NodeLookupSupport.toJavaMethod(decompiler, relCls, relatedNode));
+                    }
+                }
+            }
         }
 
-        String previousName = primary.getName();
-        List<JavaClass> affectedClasses = new ArrayList<>();
-        JsonArray affectedMethods = new JsonArray();
+        String previousName = primary.getMethodNode().getAlias();
+        Set<JavaClass> affectedClasses = new LinkedHashSet<>();
+        List<ICodeRename> upserts = new ArrayList<>();
+        List<IJavaNodeRef> removals = new ArrayList<>();
+        String trimmedNewName = newName != null ? newName.trim() : null;
 
         for (JavaMethod target : targets) {
             affectedClasses.add(target.getDeclaringClass());
             JadxNodeRef ref = JadxNodeRef.forMth(target);
             if (reset) {
-                target.removeAlias();
-                session.upsertRename(new JadxCodeRename(ref, ""), List.of(target.getDeclaringClass()));
+                removals.add(ref);
             } else {
-                ICodeRename rename = new JadxCodeRename(ref, newName.trim());
-                session.upsertRename(rename, List.of(target.getDeclaringClass()));
+                upserts.add(new JadxCodeRename(ref, trimmedNewName));
             }
+        }
+
+        // Because JADX's MethodNode.rename unifies aliases across MethodOverrideAttr, purge stale conflicting
+        // override entries in codeData even if renameOverrides=false so UserRenames HashMap order cannot clobber.
+        if (!renameOverrides) {
+            MethodOverrideAttr ovAttr = primary.getMethodNode().get(AType.METHOD_OVERRIDE);
+            if (ovAttr != null) {
+                for (MethodNode relatedNode : ovAttr.getRelatedMthNodes()) {
+                    if (!relatedNode.equals(primary.getMethodNode())) {
+                        removals.add(new JadxNodeRef(
+                                IJavaNodeRef.RefType.METHOD,
+                                relatedNode.getParentClass().getRawName(),
+                                relatedNode.getMethodInfo().getShortId()
+                        ));
+                    }
+                }
+            }
+        }
+
+        Runnable resetAction = reset ? () -> {
+            for (JavaMethod target : targets) {
+                clearMethodAlias(target.getMethodNode());
+            }
+            if (!renameOverrides) {
+                MethodOverrideAttr ovAttr = primary.getMethodNode().get(AType.METHOD_OVERRIDE);
+                if (ovAttr != null) {
+                    for (MethodNode relatedNode : ovAttr.getRelatedMthNodes()) {
+                        clearMethodAlias(relatedNode);
+                    }
+                }
+            }
+        } : null;
+
+        session.applyRenameBatch(upserts, removals, resetAction, affectedClasses);
+
+        JsonArray affectedMethods = new JsonArray();
+        for (JavaMethod target : targets) {
             affectedMethods.add(NodeLookupSupport.describeNode(target));
         }
 
-        String updatedName = primary.getName();
+        String updatedName = primary.getMethodNode().getAlias();
         JsonObject structured = new JsonObject();
         structured.addProperty("kind", "method");
         structured.addProperty("declaring_class", cls.getFullName());
@@ -262,8 +328,12 @@ public final class RenameSymbolTool implements McpTool {
         structured.addProperty("workspace_mutated_in_memory", true);
 
         return McpTool.successResult(
-                String.format("Renamed %d method(s) (%s#%s -> %s).",
-                        targets.size(), cls.getFullName(), previousName, updatedName),
+                String.format("%s %d method(s) (%s#%s -> %s).",
+                        reset ? "Reset" : "Renamed",
+                        targets.size(),
+                        cls.getFullName(),
+                        previousName,
+                        updatedName),
                 structured
         );
     }
@@ -309,13 +379,25 @@ public final class RenameSymbolTool implements McpTool {
         JadxNodeRef ref = JadxNodeRef.forFld(field);
 
         if (reset) {
-            field.removeAlias();
-            session.upsertRename(new JadxCodeRename(ref, ""), List.of(cls));
+            session.applyRenameBatch(
+                    List.of(),
+                    List.of(ref),
+                    () -> {
+                        field.removeAlias();
+                        field.getFieldNode().remove(AType.RENAME_REASON);
+                    },
+                    List.of(cls)
+            );
         } else {
-            session.upsertRename(new JadxCodeRename(ref, newName.trim()), List.of(cls));
+            session.applyRenameBatch(
+                    List.of(new JadxCodeRename(ref, newName.trim())),
+                    List.of(),
+                    null,
+                    List.of(cls)
+            );
         }
 
-        String updatedName = field.getName();
+        String updatedName = field.getFieldNode().getAlias();
         JsonObject structured = new JsonObject();
         structured.addProperty("kind", "field");
         structured.addProperty("declaring_class", cls.getFullName());
@@ -326,9 +408,17 @@ public final class RenameSymbolTool implements McpTool {
         structured.addProperty("workspace_mutated_in_memory", true);
 
         return McpTool.successResult(
-                String.format("Renamed field %s#%s -> %s.", cls.getFullName(), previousName, updatedName),
+                String.format("%s field %s#%s -> %s.", reset ? "Reset" : "Renamed", cls.getFullName(), previousName, updatedName),
                 structured
         );
+    }
+
+    private static void clearMethodAlias(MethodNode mthNode) {
+        if (mthNode == null) {
+            return;
+        }
+        mthNode.getMethodInfo().removeAlias();
+        mthNode.remove(AType.RENAME_REASON);
     }
 
     private static void validateNewName(String kind, String newName) {
