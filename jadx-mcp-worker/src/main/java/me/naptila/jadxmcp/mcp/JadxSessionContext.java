@@ -31,6 +31,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -39,6 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class JadxSessionContext implements AutoCloseable {
     private final AtomicBoolean open = new AtomicBoolean();
     private final AtomicBoolean dirty = new AtomicBoolean();
+    private final Map<String, PoisonClassRecord> poisonClasses = new ConcurrentHashMap<>();
 
     private volatile Path sessionInputPath;
     private volatile Path sessionDataDir;
@@ -131,6 +133,7 @@ public final class JadxSessionContext implements AutoCloseable {
         this.codeCache = lruCache;
         this.jadxArgs = args;
         this.decompiler = instance;
+        this.poisonClasses.clear();
         this.dirty.set(false);
         this.open.set(true);
     }
@@ -189,6 +192,20 @@ public final class JadxSessionContext implements AutoCloseable {
 
     public void markDirty() {
         dirty.set(true);
+    }
+
+    public void recordPoisonClass(PoisonClassRecord record) {
+        if (record != null && record.rawClassName() != null) {
+            poisonClasses.put(record.rawClassName(), record);
+        }
+    }
+
+    public PoisonClassRecord getPoisonClass(String rawClassName) {
+        return rawClassName != null ? poisonClasses.get(rawClassName) : null;
+    }
+
+    public Map<String, PoisonClassRecord> poisonClasses() {
+        return Map.copyOf(poisonClasses);
     }
 
     public Set<Path> protectedInputPaths() {
@@ -327,6 +344,10 @@ public final class JadxSessionContext implements AutoCloseable {
     }
 
     public JsonObject saveProject(Path destination, boolean overwrite) throws IOException {
+        return saveProject(destination, overwrite, true);
+    }
+
+    public JsonObject saveProject(Path destination, boolean overwrite, boolean clearDirty) throws IOException {
         requireDecompiler();
         Path normalizedDest = destination.toAbsolutePath().normalize();
         if (!normalizedDest.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jadx")) {
@@ -352,7 +373,9 @@ public final class JadxSessionContext implements AutoCloseable {
         );
 
         String digest = Hashing.sha256(Files.readAllBytes(installed.path()));
-        dirty.set(false);
+        if (clearDirty) {
+            dirty.set(false);
+        }
 
         JsonObject result = new JsonObject();
         result.addProperty("ok", true);
@@ -398,6 +421,15 @@ public final class JadxSessionContext implements AutoCloseable {
             );
         }
     }
+
+    public record PoisonClassRecord(
+            String rawClassName,
+            String displayClassName,
+            String failureKind,
+            String reason,
+            String stackHint,
+            long recordedAtMillis
+    ) {}
 
     public record OpenOptions(
             boolean deobfuscate,

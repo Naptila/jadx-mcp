@@ -18,10 +18,14 @@ public final class SaveProjectHandler {
     }
 
     public JsonObject save(String destinationPath, boolean overwrite) throws IOException {
+        return save(destinationPath, overwrite, true);
+    }
+
+    public JsonObject save(String destinationPath, boolean overwrite, boolean clearDirty) throws IOException {
         Path destination = Path.of(destinationPath);
         if (!destination.isAbsolute()) {
             throw new IllegalArgumentException("destination must be an absolute path");
         }
-        return sessionContext.saveProject(destination, overwrite);
+        return sessionContext.saveProject(destination, overwrite, clearDirty);
     }
 }

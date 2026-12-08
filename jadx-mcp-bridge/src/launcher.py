@@ -29,6 +29,7 @@ from sessions import (
     Session,
     SessionManager,
     TerminatedSessionRecord,
+    clean_autosave_stem,
     new_session_timestamp,
 )
 
@@ -781,6 +782,10 @@ class WorkerLauncher:
                         if isinstance(health.get("memory"), dict)
                         else None
                     )
+                    checkpoint_path = (
+                        self._config.effective_autosave_dir
+                        / f"{clean_autosave_stem(paths.input_path)}.checkpoint-{sid}.jadx"
+                    )
                     session = Session(
                         sid=sid,
                         process=process,
@@ -797,6 +802,7 @@ class WorkerLauncher:
                         worker_pid=observed_worker[0],
                         worker_create_time=observed_worker[1],
                         last_memory=initial_memory,
+                        checkpoint_path=checkpoint_path,
                     )
                     await self._sessions.activate(session)
                     activated = True
@@ -879,6 +885,11 @@ class WorkerLauncher:
                 await self._sessions.remove(sid, tombstone=tombstone)
                 await self._reservations.release(sid)
                 shutil.rmtree(session.session_dir, ignore_errors=True)
+                if not record_crash and session.checkpoint_path is not None:
+                    try:
+                        session.checkpoint_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             return tombstone
 
     async def _build_tombstone(
@@ -896,6 +907,16 @@ class WorkerLauncher:
         oom = self._has_memory_failure(session.log_path) or exit_code == 3
         effective_reason = "oom" if oom else reason
         log_tail = self._read_sanitized_log_tail(session.log_path, session.token)
+        retained_checkpoint: Path | None = None
+        if session.checkpoint_path is not None:
+            try:
+                if (
+                    session.checkpoint_path.is_file()
+                    and session.checkpoint_path.stat().st_size > 0
+                ):
+                    retained_checkpoint = session.checkpoint_path
+            except OSError:
+                retained_checkpoint = None
         return TerminatedSessionRecord(
             sid=session.sid,
             input_path=session.input_path,
@@ -909,6 +930,7 @@ class WorkerLauncher:
             log_tail=log_tail,
             was_dirty=session.dirty,
             terminated_at_epoch=time.time(),
+            recovery_checkpoint_path=retained_checkpoint,
         )
 
     @staticmethod

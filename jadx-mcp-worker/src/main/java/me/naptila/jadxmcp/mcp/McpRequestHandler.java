@@ -12,7 +12,9 @@ import me.naptila.jadxmcp.mcp.WorkerOperationCoordinator.WorkerClosingException;
 import me.naptila.jadxmcp.mcp.internal.HealthHandler;
 import me.naptila.jadxmcp.mcp.internal.SaveProjectHandler;
 import me.naptila.jadxmcp.mcp.internal.ShutdownHandler;
+import me.naptila.jadxmcp.mcp.internal.WorkerMemoryTelemetry;
 import me.naptila.jadxmcp.mcp.util.ToolCancellation.OperationInterruptedException;
+import me.naptila.jadxmcp.mcp.util.ToolErrors;
 
 import java.nio.file.FileAlreadyExistsException;
 import java.util.concurrent.TimeUnit;
@@ -111,12 +113,16 @@ public final class McpRequestHandler {
             return error(id, -32602, "Invalid params");
         }
         try {
-            return success(id, operationCoordinator.execute(
+            JsonObject toolPayload = operationCoordinator.execute(
                     operationId,
                     timeoutSeconds(tool.name()),
                     TimeUnit.SECONDS,
                     () -> tool.execute(arguments)
-            ));
+            );
+            if (toolPayload != null) {
+                toolPayload.add("_worker_telemetry", WorkerMemoryTelemetry.sample());
+            }
+            return success(id, toolPayload);
         } catch (WorkerClosingException ex) {
             return error(id, -32003, "Worker is shutting down");
         } catch (OperationTimeoutException ex) {
@@ -125,6 +131,22 @@ public final class McpRequestHandler {
             return error(id, -32005, "Tool operation was cancelled");
         } catch (IllegalArgumentException ex) {
             return error(id, -32602, "Invalid params: " + exceptionMessage(ex));
+        } catch (OutOfMemoryError oom) {
+            System.gc();
+            JsonObject contained = ToolErrors.error(
+                    "worker_oom_contained",
+                    "Tool '" + tool.name() + "' hit JVM OutOfMemoryError and was aborted to keep the session alive. "
+                            + "Narrow query scope, use get_class_smali, or increase JADX_WORKER_MAX_HEAP_MB."
+            );
+            contained.add("_worker_telemetry", WorkerMemoryTelemetry.sample());
+            return success(id, contained);
+        } catch (StackOverflowError soe) {
+            JsonObject contained = ToolErrors.error(
+                    "worker_stack_overflow_contained",
+                    "Tool '" + tool.name() + "' hit StackOverflowError and was aborted to keep the session alive."
+            );
+            contained.add("_worker_telemetry", WorkerMemoryTelemetry.sample());
+            return success(id, contained);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             return error(id, -32603, "Operation interrupted");
@@ -203,9 +225,19 @@ public final class McpRequestHandler {
             return error(id, -32602, "Invalid params");
         }
 
+        JsonElement clearDirtyEl = params.get("clear_dirty");
+        boolean clearDirty = true;
+        if (clearDirtyEl != null && !clearDirtyEl.isJsonNull()) {
+            if (!clearDirtyEl.isJsonPrimitive() || !clearDirtyEl.getAsJsonPrimitive().isBoolean()) {
+                return error(id, -32602, "Invalid params");
+            }
+            clearDirty = clearDirtyEl.getAsBoolean();
+        }
+        boolean finalClearDirty = clearDirty;
+
         try {
             JsonObject result = operationCoordinator.execute(
-                    () -> saveProjectHandler.save(destination, overwriteElement.getAsBoolean())
+                    () -> saveProjectHandler.save(destination, overwriteElement.getAsBoolean(), finalClearDirty)
             );
             health.clearOperationError();
             return success(id, result);

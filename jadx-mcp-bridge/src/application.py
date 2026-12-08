@@ -817,6 +817,11 @@ class BridgeToolService:
             session.save_error = None
             session.save_failure_count = 0
             session.retry_after = 0.0
+            if session.checkpoint_path is not None and session.checkpoint_path != destination:
+                try:
+                    session.checkpoint_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return saved
         except (OSError, PathReservationError, SaveWorkspaceError) as error:
             session.save_error = str(error)[:1000]

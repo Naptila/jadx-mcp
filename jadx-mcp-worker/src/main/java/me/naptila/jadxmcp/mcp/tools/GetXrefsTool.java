@@ -12,6 +12,7 @@ import jadx.api.JavaNode;
 import jadx.core.dex.info.MethodInfo;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
+import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.DecompileOutcome;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.ClassLookupResult;
@@ -340,7 +341,7 @@ public final class GetXrefsTool implements McpTool {
         }
     }
 
-    private static EdgePage collectDirectUsages(JavaNode target, boolean includeLines, int offset, int limit) {
+    private EdgePage collectDirectUsages(JavaNode target, boolean includeLines, int offset, int limit) {
         List<JavaNode> usages = target.getUseIn();
         int total = usages.size();
         int end = Math.min(total, offset + limit);
@@ -440,17 +441,18 @@ public final class GetXrefsTool implements McpTool {
         return node.getFullName();
     }
 
-    private static List<Integer> findUsageLines(JavaNode referencingNode, JavaNode targetNode) {
+    private List<Integer> findUsageLines(JavaNode referencingNode, JavaNode targetNode) {
         List<Integer> lines = new ArrayList<>();
         try {
             JavaClass topClass = referencingNode.getTopParentClass();
             if (topClass == null) {
                 return lines;
             }
-            ICodeInfo codeInfo = topClass.getCodeInfo();
-            if (codeInfo == null) {
+            DecompileOutcome outcome = SafeDecompileSupport.decompile(session, topClass, "default", false);
+            if (!outcome.ok() || outcome.codeInfo() == null) {
                 return lines;
             }
+            ICodeInfo codeInfo = outcome.codeInfo();
             List<Integer> positions = topClass.getUsePlacesFor(codeInfo, targetNode);
             if (positions == null || positions.isEmpty()) {
                 return lines;

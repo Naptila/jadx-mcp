@@ -1,8 +1,8 @@
 package me.naptila.jadxmcp.mcp.tools;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
-import jadx.api.DecompilationMode;
 import jadx.api.ICodeInfo;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
@@ -20,6 +20,7 @@ import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.tools.DecompilationDiagnosticsSupport.DiagnosticsSummary;
+import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.DecompileOutcome;
 import me.naptila.jadxmcp.mcp.util.ConditionalReadSupport;
 import me.naptila.jadxmcp.mcp.util.Hashing;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
@@ -148,38 +149,17 @@ public final class DecompileMethodTool implements McpTool {
         AccessInfo acc = mthNode.getAccessFlags();
         JavaClass codeHost = DecompileClassTool.resolveCodeHost(cls);
 
-        String effectiveMode;
-        ICodeInfo hostCodeInfo;
-        try {
-            if ("default".equals(modeStr)) {
-                hostCodeInfo = codeHost.getCodeInfo();
-                effectiveMode = session.openOptions().decompilationMode().name().toLowerCase(Locale.ROOT);
-            } else {
-                DecompilationMode overrideMode = DecompilationMode.valueOf(modeStr.toUpperCase(Locale.ROOT));
-                hostCodeInfo = codeHost.getClassNode().decompileWithMode(overrideMode);
-                effectiveMode = overrideMode.name().toLowerCase(Locale.ROOT);
-            }
-        } catch (Exception ex) {
-            return ToolErrors.error(
-                    "decompile_method_failed",
-                    "Failed to decompile host class for " + info.getShortId() + ": "
-                            + ToolErrors.safeExceptionMessage(ex)
-            );
-        }
-
-        String hostCode = hostCodeInfo != null && hostCodeInfo.getCodeStr() != null
-                ? hostCodeInfo.getCodeStr()
-                : "";
+        DecompileOutcome outcome = SafeDecompileSupport.decompile(session, codeHost, modeStr, true);
+        String effectiveMode = outcome.effectiveMode();
+        ICodeInfo hostCodeInfo = outcome.codeInfo();
+        String hostCode = outcome.source() != null ? outcome.source() : "";
         MethodNode postDecompMth = cls.getClassNode().searchMethodByShortId(info.getShortId());
         if (postDecompMth != null) {
             mthNode = postDecompMth;
         }
-        ExtractedMethod extracted = extractVerifiedMethodSlice(
-                hostCodeInfo,
-                hostCode,
-                cls.getClassNode(),
-                mthNode
-        );
+        ExtractedMethod extracted = outcome.ok()
+                ? extractVerifiedMethodSlice(hostCodeInfo, hostCode, cls.getClassNode(), mthNode)
+                : ExtractedMethod.unavailable();
 
         String fullSnippet = extracted.snippet();
         DiagnosticsSummary diag = DecompilationDiagnosticsSupport.collect(mthNode, fullSnippet);
@@ -190,13 +170,19 @@ public final class DecompileMethodTool implements McpTool {
                 diag = clsDiag;
             }
         }
+        JsonArray diagArray = diag.diagnostics();
+        int errorCount = diag.errorCount();
+        if (!outcome.ok()) {
+            SafeDecompileSupport.appendOutcomeDiagnostic(diagArray, outcome);
+            errorCount++;
+        }
 
         boolean isDeclarationOnly = extracted.foundInHost()
-                && (acc.isNative() || acc.isAbstract() || (mthNode.isNoCode() && !diag.hasFailures()));
+                && (acc.isNative() || acc.isAbstract() || (mthNode.isNoCode() && errorCount == 0 && !diag.hasFailures()));
         String bodyStatus;
-        if (!extracted.foundInHost() || fullSnippet.isBlank()) {
+        if (!outcome.ok() || !extracted.foundInHost() || fullSnippet.isBlank()) {
             bodyStatus = "source_unavailable";
-        } else if (diag.hasFailures()) {
+        } else if (errorCount > 0 || diag.hasFailures()) {
             bodyStatus = "partial_or_stub";
         } else if (isDeclarationOnly) {
             bodyStatus = "declaration_only";
@@ -204,8 +190,9 @@ public final class DecompileMethodTool implements McpTool {
             bodyStatus = "recovered_body";
         }
 
+        boolean unrecoverableJavaBytecode = "bytecode_decode_oom".equals(outcome.failureKind());
         String fallbackHint = null;
-        if ("source_unavailable".equals(bodyStatus) || "partial_or_stub".equals(bodyStatus)) {
+        if (!unrecoverableJavaBytecode && ("source_unavailable".equals(bodyStatus) || "partial_or_stub".equals(bodyStatus))) {
             if (!"fallback".equals(effectiveMode)) {
                 fallbackHint = "simple".equals(effectiveMode) ? "fallback" : "simple";
             }
@@ -228,8 +215,17 @@ public final class DecompileMethodTool implements McpTool {
         structured.addProperty("is_native", acc.isNative());
         structured.addProperty("is_abstract", acc.isAbstract());
         structured.addProperty("mode", effectiveMode);
+        if (outcome.degradedFromMode() != null) {
+            structured.addProperty("degraded_from_mode", outcome.degradedFromMode());
+        }
         structured.addProperty("body_status", bodyStatus);
         structured.addProperty("source_available", !"source_unavailable".equals(bodyStatus));
+        structured.addProperty("poison_class", outcome.poisoned());
+        if (outcome.failureKind() != null) {
+            structured.addProperty("failure_kind", outcome.failureKind());
+        } else {
+            structured.add("failure_kind", JsonNull.INSTANCE);
+        }
         if (extracted.hostStartLine() != null) {
             structured.addProperty("host_start_line", extracted.hostStartLine());
         } else {
@@ -240,9 +236,9 @@ public final class DecompileMethodTool implements McpTool {
         } else {
             structured.add("host_end_line", JsonNull.INSTANCE);
         }
-        structured.addProperty("decompilation_error_count", diag.errorCount());
+        structured.addProperty("decompilation_error_count", errorCount);
         structured.addProperty("decompilation_warning_count", diag.warningCount());
-        structured.add("decompilation_diagnostics", diag.diagnostics());
+        structured.add("decompilation_diagnostics", diagArray);
         if (fallbackHint != null) {
             structured.addProperty("fallback_mode_hint", fallbackHint);
         } else {
@@ -263,13 +259,22 @@ public final class DecompileMethodTool implements McpTool {
         }
 
         if ("source_unavailable".equals(bodyStatus)) {
-            String msg = String.format(
-                    "Java source body is unavailable for %s#%s in mode=%s (method was omitted, inlined, or failed instruction decoding). Retry with mode='%s' or inspect bytecode via get_class_smali.",
-                    cls.getFullName(),
-                    info.getShortId(),
-                    effectiveMode,
-                    fallbackHint != null ? fallbackHint : "fallback"
-            );
+            String msg = unrecoverableJavaBytecode
+                    ? String.format(
+                            "Java source body is unavailable for %s#%s (%s). Inspect full bytecode disassembly via get_class_smali.",
+                            cls.getFullName(),
+                            info.getShortId(),
+                            outcome.errorMessage() != null ? outcome.errorMessage() : "bytecode decoder failure"
+                    )
+                    : String.format(
+                            "Java source body is unavailable for %s#%s in mode=%s (method was omitted, inlined, or failed instruction decoding). %s",
+                            cls.getFullName(),
+                            info.getShortId(),
+                            effectiveMode,
+                            fallbackHint != null
+                                    ? "Retry with mode='" + fallbackHint + "' or inspect bytecode via get_class_smali."
+                                    : "Inspect bytecode via get_class_smali."
+                    );
             return McpTool.successResult(msg, structured);
         }
 

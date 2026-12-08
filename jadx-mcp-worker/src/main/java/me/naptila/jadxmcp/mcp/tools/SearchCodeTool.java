@@ -15,6 +15,7 @@ import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.internal.BoundedLruCodeCache;
+import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.DecompileOutcome;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport;
 import me.naptila.jadxmcp.mcp.util.ToolArguments;
@@ -105,6 +106,7 @@ public final class SearchCodeTool implements McpTool {
         BoundedLruCodeCache cache = session.codeCache();
         JsonArray matches = new JsonArray();
         List<String> failedClasses = new ArrayList<>();
+        int failedClassesTotal = 0;
         int scannedClasses = 0;
         int matchIndex = 0;
         boolean hasMore = false;
@@ -126,19 +128,19 @@ public final class SearchCodeTool implements McpTool {
 
             boolean wasCached = cache != null && cache.contains(cls.getFullName());
             scannedClasses++;
-            ICodeInfo codeInfo;
-            try {
-                codeInfo = cls.getCodeInfo();
-            } catch (Exception ex) {
+            DecompileOutcome outcome = SafeDecompileSupport.decompile(session, cls, "default", false);
+            if (!outcome.ok()) {
+                failedClassesTotal++;
                 if (failedClasses.size() < 20) {
                     failedClasses.add(cls.getFullName());
                 }
                 continue;
             }
+            ICodeInfo codeInfo = outcome.codeInfo();
             if (codeInfo == null) {
                 continue;
             }
-            String code = codeInfo.getCodeStr();
+            String code = outcome.source();
             if (code == null || code.isEmpty()) {
                 continue;
             }
@@ -195,12 +197,7 @@ public final class SearchCodeTool implements McpTool {
             } finally {
                 // Keep memory flat during broad sweeps across hundreds/thousands of uncached classes.
                 if (!wasCached && scannedClasses > 64) {
-                    try {
-                        cls.getClassNode().unloadFromCache();
-                        cls.unload();
-                    } catch (RuntimeException ignored) {
-                        // Best-effort transient eviction.
-                    }
+                    SafeDecompileSupport.unloadTransientState(session, cls, false);
                 }
             }
         }
@@ -223,6 +220,7 @@ public final class SearchCodeTool implements McpTool {
             structured.add("next_offset", JsonNull.INSTANCE);
         }
         structured.add("matches", matches);
+        structured.addProperty("failed_classes_total", failedClassesTotal);
         if (!failedClasses.isEmpty()) {
             JsonArray failed = new JsonArray();
             for (String fc : failedClasses) {

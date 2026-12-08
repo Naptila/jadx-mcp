@@ -70,7 +70,14 @@ def terminated_session_error(record: TerminatedSessionRecord) -> types.CallToolR
         parts.append(f"(reason={record.termination_reason})")
     if record.last_operation:
         parts.append(f"during '{record.last_operation}'")
-    summary = " ".join(parts) + ". Reopen the target with jadx_open to start a new Worker."
+    summary = " ".join(parts) + "."
+    if record.recovery_checkpoint_path is not None:
+        summary += (
+            f" All prior in-memory edits were preserved in {record.recovery_checkpoint_path}; "
+            "pass that .jadx path to jadx_open to resume without data loss."
+        )
+    else:
+        summary += " Reopen the target with jadx_open to start a new Worker."
     return _proxy_error(summary, error_code, record.to_public_dict())
 
 
@@ -242,6 +249,7 @@ class WorkerToolProxy:
                     reserved_output = canonical_output
                     forwarded["output_path"] = str(reserved_output)
                 try:
+                    telemetry: dict[str, Any] = {}
                     result = await self._rpc_client.call_tool(
                         session.port,
                         session.token,
@@ -249,13 +257,17 @@ class WorkerToolProxy:
                         forwarded,
                         operation_id=operation_id,
                         timeout_sec=http_timeout,
+                        telemetry_sink=telemetry,
                     )
-                    if isinstance(result.structuredContent, dict) and isinstance(
+                    if telemetry:
+                        session.last_memory = telemetry
+                    elif isinstance(result.structuredContent, dict) and isinstance(
                         result.structuredContent.get("memory"), dict
                     ):
                         session.last_memory = result.structuredContent["memory"]
                     if _did_mutate_workspace(name, result):
                         session.dirty = True
+                        await self._checkpoint_dirty_session(session)
                     return result
                 finally:
                     if reserved_output is not None and self._reservations is not None:
@@ -312,6 +324,28 @@ class WorkerToolProxy:
         finally:
             session.busy_count -= 1
             session.last_touched = time.monotonic()
+
+    async def _checkpoint_dirty_session(self, session: Session) -> None:
+        """Best-effort crash-recovery .jadx checkpoint after workspace mutations without clearing dirty."""
+        checkpoint = session.checkpoint_path
+        if checkpoint is None or not self._is_ready(session):
+            return
+        try:
+            checkpoint.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            await self._rpc_client.request(
+                session.port,
+                session.token,
+                "save_workspace",
+                {
+                    "destination": str(checkpoint),
+                    "overwrite": True,
+                    "clear_dirty": False,
+                },
+                timeout_sec=30.0,
+            )
+        except (OSError, WorkerRpcError):
+            # Best-effort recovery checkpoint; never fail the already-succeeded mutation call.
+            pass
 
     async def _cancel_and_drain(
         self,

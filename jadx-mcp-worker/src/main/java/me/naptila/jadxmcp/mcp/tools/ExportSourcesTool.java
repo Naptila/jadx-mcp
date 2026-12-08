@@ -1,5 +1,6 @@
 package me.naptila.jadxmcp.mcp.tools;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
@@ -24,6 +25,7 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -134,7 +136,7 @@ public final class ExportSourcesTool implements McpTool {
         try {
             Path exportDir = stagingRoot.resolve("content");
             Files.createDirectories(exportDir);
-            runIsolatedExport(exportDir, pkgFilter, includeSources, includeResources, exportGradle);
+            Set<String> skippedPoison = runIsolatedExport(exportDir, pkgFilter, includeSources, includeResources, exportGradle);
 
             AtomicFileInstaller.Result installed = AtomicFileInstaller.install(
                     session.protectedInputPaths(),
@@ -152,6 +154,7 @@ public final class ExportSourcesTool implements McpTool {
             structured.addProperty("include_sources", includeSources);
             structured.addProperty("include_resources", includeResources);
             structured.addProperty("export_gradle", exportGradle);
+            addSkippedPoisonMetadata(structured, skippedPoison);
 
             return McpTool.successResult(
                     String.format("Exported %d files to ZIP %s (%d bytes).",
@@ -182,7 +185,7 @@ public final class ExportSourcesTool implements McpTool {
             Files.createDirectories(dirDest);
         }
 
-        runIsolatedExport(dirDest, pkgFilter, includeSources, includeResources, exportGradle);
+        Set<String> skippedPoison = runIsolatedExport(dirDest, pkgFilter, includeSources, includeResources, exportGradle);
         long fileCount;
         try (Stream<Path> walk = Files.walk(dirDest)) {
             fileCount = walk.filter(Files::isRegularFile).count();
@@ -195,6 +198,7 @@ public final class ExportSourcesTool implements McpTool {
         structured.addProperty("include_sources", includeSources);
         structured.addProperty("include_resources", includeResources);
         structured.addProperty("export_gradle", exportGradle);
+        addSkippedPoisonMetadata(structured, skippedPoison);
 
         return McpTool.successResult(
                 String.format("Exported %d files to directory %s.", fileCount, dirDest),
@@ -202,14 +206,16 @@ public final class ExportSourcesTool implements McpTool {
         );
     }
 
-    private void runIsolatedExport(Path outDir,
-                                   String pkgFilter,
-                                   boolean includeSources,
-                                   boolean includeResources,
-                                   boolean exportGradle) throws IOException {
+    private Set<String> runIsolatedExport(Path outDir,
+                                          String pkgFilter,
+                                          boolean includeSources,
+                                          boolean includeResources,
+                                          boolean exportGradle) throws IOException {
         Path tempEnv = session.sessionDataDir().resolve("exporter-env-" + UUID.randomUUID());
         Files.createDirectories(tempEnv);
         JadxSessionContext.OpenOptions opts = session.openOptions();
+        Map<String, JadxSessionContext.PoisonClassRecord> knownPoison = session.poisonClasses();
+        Set<String> skippedPoison = java.util.Collections.synchronizedSet(new LinkedHashSet<>());
 
         JadxArgs args = new JadxArgs();
         List<File> inputFiles = session.loadedBinaryPaths().stream().map(Path::toFile).toList();
@@ -227,9 +233,25 @@ public final class ExportSourcesTool implements McpTool {
         args.setSkipSources(!includeSources);
         args.setSkipResources(!includeResources && !exportGradle);
         args.setExportAsGradleProject(exportGradle);
-        if (pkgFilter != null && !pkgFilter.isBlank()) {
-            args.setClassFilter(clsFullName -> clsFullName != null
-                    && (clsFullName.equals(pkgFilter) || clsFullName.startsWith(pkgFilter + ".")));
+        boolean hasPkgFilter = pkgFilter != null && !pkgFilter.isBlank();
+        if (hasPkgFilter || !knownPoison.isEmpty()) {
+            args.setClassFilter(clsFullName -> {
+                if (clsFullName == null) {
+                    return false;
+                }
+                if (hasPkgFilter && !(clsFullName.equals(pkgFilter) || clsFullName.startsWith(pkgFilter + "."))) {
+                    return false;
+                }
+                JadxSessionContext.PoisonClassRecord poison = knownPoison.get(clsFullName);
+                if (poison == null && clsFullName.startsWith("defpackage.")) {
+                    poison = knownPoison.get(clsFullName.substring("defpackage.".length()));
+                }
+                if (poison != null && "bytecode_decode_oom".equals(poison.failureKind())) {
+                    skippedPoison.add(poison.displayClassName());
+                    return false;
+                }
+                return true;
+            });
         }
 
         try (JadxDecompiler exporter = new JadxDecompiler(args)) {
@@ -237,8 +259,22 @@ public final class ExportSourcesTool implements McpTool {
             exporter.load();
             ToolCancellation.checkCancelled();
             exporter.save();
+        } catch (OutOfMemoryError oom) {
+            System.gc();
+            throw new IOException("Export aborted due to OutOfMemoryError (narrow package_filter or increase JADX_WORKER_MAX_HEAP_MB)");
         } finally {
             deleteRecursively(tempEnv);
+        }
+        return skippedPoison;
+    }
+
+    private static void addSkippedPoisonMetadata(JsonObject structured, Set<String> skippedPoison) {
+        if (skippedPoison != null && !skippedPoison.isEmpty()) {
+            JsonArray arr = new JsonArray();
+            for (String cls : skippedPoison) {
+                arr.add(cls);
+            }
+            structured.add("skipped_poison_classes", arr);
         }
     }
 

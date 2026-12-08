@@ -103,6 +103,7 @@ class WorkerRpcClient:
         *,
         operation_id: str | None = None,
         timeout_sec: float = 310.0,
+        telemetry_sink: dict[str, Any] | None = None,
     ) -> types.CallToolResult:
         params: dict[str, Any] = {"name": name, "arguments": arguments}
         if operation_id is not None:
@@ -114,6 +115,12 @@ class WorkerRpcClient:
             params,
             timeout_sec=timeout_sec,
         )
+        if isinstance(result, dict):
+            result = dict(result)
+            worker_telemetry = result.pop("_worker_telemetry", None)
+            if telemetry_sink is not None and isinstance(worker_telemetry, dict):
+                telemetry_sink.clear()
+                telemetry_sink.update(worker_telemetry)
         try:
             return types.CallToolResult.model_validate(result)
         except ValueError as error:

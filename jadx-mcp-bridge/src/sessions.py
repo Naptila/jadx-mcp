@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -15,6 +16,18 @@ from anyio.abc import Process
 
 
 _MAX_TERMINATED_RECORDS = 64
+_AUTOSAVE_SUFFIX_RE = re.compile(
+    r"(?:\.(?:jadx-autosave|checkpoint)-[0-9a-f]{6,32})+$",
+    re.IGNORECASE,
+)
+
+
+def clean_autosave_stem(input_path: Path) -> str:
+    """Strip stacked autosave/checkpoint suffixes when deriving a new default .jadx stem."""
+    stem = _AUTOSAVE_SUFFIX_RE.sub("", input_path.stem)
+    while stem.lower().endswith(".jadx") and len(stem) > 5:
+        stem = _AUTOSAVE_SUFFIX_RE.sub("", stem[:-5])
+    return stem or input_path.stem
 
 
 class SessionCapacityError(RuntimeError):
@@ -51,6 +64,7 @@ class TerminatedSessionRecord:
     log_tail: str | None
     was_dirty: bool
     terminated_at_epoch: float
+    recovery_checkpoint_path: Path | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -66,6 +80,8 @@ class TerminatedSessionRecord:
             "was_dirty": self.was_dirty,
             "terminated_at_epoch": round(self.terminated_at_epoch, 3),
         }
+        if self.recovery_checkpoint_path is not None:
+            payload["recovery_checkpoint_path"] = str(self.recovery_checkpoint_path)
         if self.last_memory is not None:
             payload["last_memory"] = self.last_memory
         if self.log_tail:
@@ -99,6 +115,7 @@ class Session:
     worker_create_time: int | None = None
     last_memory: dict[str, Any] | None = None
     last_operation: str | None = None
+    checkpoint_path: Path | None = None
 
     @property
     def effective_pid(self) -> int:
@@ -341,7 +358,8 @@ class PathReservations:
         """Validate and reserve canonical paths for a pending session."""
         canonical_input = self._canonical_input(input_path)
         if autosave_path is None:
-            default_name = f"{canonical_input.stem}.jadx-autosave-{sid}.jadx"
+            base_stem = clean_autosave_stem(canonical_input)
+            default_name = f"{base_stem}.jadx-autosave-{sid}.jadx"
             base_dir = default_autosave_dir or self._default_autosave_dir
             if base_dir is not None:
                 try:

@@ -149,7 +149,6 @@ class BridgeConfig:
         )
         return [
             heap_option,
-            "-XX:+ExitOnOutOfMemoryError",
             "-Djava.awt.headless=true",
         ]
 
