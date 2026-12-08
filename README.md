@@ -16,14 +16,14 @@ No JADX fork, source checkout, or shaded fat-JAR rebuild is required.
 | Domain | Capabilities |
 | --- | --- |
 | Multi-format Inputs | Open APK, DEX, JAR, AAR, AAB, XAPK, APKS, APKM, Smali, `.class`, ZIP, or existing JADX GUI `.jadx` project files with per-session deobfuscation and mode flags |
-| Workspace & Structure | Workspace summary (`workspace_info` with JVM heap/RSS memory telemetry), package browser (`list_packages`), class browser (`list_classes` with both alias and raw names), and fast structural class inspection (`get_class_info`) without decompilation |
-| Decompilation & Disassembly | Paginated full-class Java decompilation (`decompile_class` with one-off `auto`/`restructure`/`simple`/`fallback` mode override), single-method decompilation (`decompile_method` with per-call `mode` override, `body_status` diagnostics, and line/char pagination), Dalvik Smali / JVM Raung disassembly (`get_class_smali` with `assembly_dialect` detection and single-method slicing), and batch source/resource/Gradle project export (`export_sources`) |
-| Android Resources | Archive and virtual `resources.arsc` subfile listing (`list_resources`), decoded `AndroidManifest.xml` reader with SDKs, conditional permissions, owner-scoped `<meta-data>`, and exported-component extraction (`get_manifest`), and text/XML/paginated-base64 resource reader (`read_resource` with `page_sha256`, `resource_sha256`, and binary magic detection) |
-| Search & Xrefs | Zero-decompilation declaration search (`search_classes_and_members` with modifier `access_filter` and scan budget), line-accurate decompiled source search with declaration-aware enclosing-method attribution (`search_code`), decoded XML/ARSC/asset search (`search_resources`), and multi-hop cross-references / call graphs with complete pagination metadata and override hierarchies (`get_xrefs`) |
-| Renaming, Comments & Mappings | In-memory package/class/method/field renaming with override family propagation (`rename_symbol`), inline code comments rendered directly in decompiled Java (`comment_node`), and 12-format mapping import/export (`apply_mappings`, `export_mappings` supporting ProGuard, Tiny v1/v2, Enigma, SRG/XSRG, TSRG v1/v2, JAM, CSRG, Recaf Simple, JOBF) |
-| Headless `.jadx` Project Sync | Atomic, zero-Swing `.jadx` project persistence (`jadx_save` / auto-save on `jadx_close`) 100% compatible with `jadx-gui` for seamless human + LLM collaborative reverse engineering |
+| Workspace & Structure | Workspace summary (`workspace_info` with JVM heap/RSS memory telemetry, load/decompile error inventory, and poison-class diagnostics), package browser (`list_packages`), class browser (`list_classes` with both alias and raw names), and fast structural class inspection (`get_class_info` with `class_kind`, `static final` `constant_value` literals, and member pagination) without decompilation |
+| Decompilation & Disassembly | Paginated full-class Java decompilation (`decompile_class` with one-off `auto`/`restructure`/`simple`/`fallback` mode override, inner-class line bounds, and per-class OOM containment), single-method decompilation (`decompile_method` with per-call `mode` override, `body_status` diagnostics, attached comments, and pagination), Dalvik Smali / JVM Raung disassembly (`get_class_smali` with `assembly_dialect` detection, single-method slicing, and bytecode instruction offsets), and batch source/resource/Gradle project export (`export_sources`) |
+| Android Resources & Containers | Container-level ZIP/APK/JAR inspector (`inspect_archive` for APK Signing Block v2/v3 custom channel blocks, EOCD comments, `STORED`/`DEFLATED` entry compression metadata, and embedded nested `.apk`/`.zip` inspection), archive and virtual `resources.arsc` subfile listing (`list_resources`), decoded `AndroidManifest.xml` reader (`get_manifest` with `include_xml=false` summary mode, pagination, structured `<intent-filter>` deep-link schemes/hosts, qualified permissions, and owner-scoped `<meta-data>`), and text/XML/paginated-base64 resource reader (`read_resource`) |
+| Search & Xrefs | Zero-decompilation declaration search (`search_classes_and_members` with modifier `access_filter` and scan budget), line-accurate decompiled source search with `class_offset`/`next_class_offset` budget-resume cursors and declaration-aware enclosing-method attribution (`search_code`), decoded XML/ARSC/asset search (`search_resources`), and multi-hop cross-references / call graphs with method-scoped `line_numbers`, pagination metadata, and override hierarchies (`get_xrefs`) |
+| Renaming, Comments & Mappings | In-memory package/class/method/field renaming with atomic override family propagation and reset (`rename_symbol`), inline code comments with bytecode `insn_offset` validation (`comment_node`), and 12-format mapping import/export (`apply_mappings` with override hierarchy propagation and auto-direction; `export_mappings` defaulting to `scope='user'` renames and omitting bulky inline text when writing `output_path`) |
+| Headless `.jadx` Project Sync | Atomic, zero-Swing `.jadx` project persistence (`jadx_save`, auto-save on `jadx_close`, and live `.checkpoint-<sid>.jadx` crash recovery after mutating calls) 100% compatible with `jadx-gui` |
 
-All 24 tools are advertised upfront on the first `tools/list` request; clients do not need dynamic tool-list notifications.
+All 25 tools are advertised upfront on the first `tools/list` request; clients do not need dynamic tool-list notifications.
 
 ## Requirements
 
@@ -113,14 +113,14 @@ All file paths passed to lifecycle or export tools must be absolute paths. `jadx
 
 ## Tool Reference
 
-Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `set_idle_ttl`); all 19 Worker analysis tools require `database`. Class lookups accept dot (`a.b.C$D`), slash (`a/b/C$D`), descriptor (`La/b/C$D;`), `\uXXXX` Unicode escapes, raw obfuscated names, and renamed aliases.
+Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `set_idle_ttl`); all 20 Worker analysis tools require `database`. Class lookups accept dot (`a.b.C$D`), slash (`a/b/C$D`), descriptor (`La/b/C$D;`), `\uXXXX` Unicode escapes, NFC/NFD Unicode variants, unqualified `defpackage` names, raw obfuscated names, and renamed aliases.
 
 ### Session Lifecycle (5 tools)
 
 | Tool | Purpose |
 | --- | --- |
 | `jadx_open` | Open an APK/DEX/JAR/AAB/XAPK/APKS/AAR/Smali/`.class`/`.jadx` in an isolated Worker |
-| `jadx_list` | List active/starting sessions, retained `terminated_sessions` crash diagnostics, slot capacity, `dirty` flags, and JADX version |
+| `jadx_list` | List active/starting sessions, retained `terminated_sessions` crash diagnostics (`clear_terminated=true` purges tombstones), slot capacity, `dirty` flags, and JADX version |
 | `set_idle_ttl` | Update per-session idle expiration timeout (`0` disables) |
 | `jadx_save` | Atomically save renames and comments to a `jadx-gui`-compatible `.jadx` project |
 | `jadx_close` | Auto-save dirty sessions (unless `save=false`) and terminate the Worker process group |
@@ -129,35 +129,36 @@ Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `s
 
 | Tool | Purpose |
 | --- | --- |
-| `workspace_info` | Summarize loaded files, JADX settings, class/package/resource counts, JVM heap/RSS telemetry, and cumulative error/warning totals |
-| `list_packages` | List packages (alias and raw names) with direct class counts, `filter`/`regex`, and pagination |
+| `workspace_info` | Summarize loaded files, JADX settings, class/package/resource counts, monotonic JVM heap/RSS telemetry, cumulative error/warning totals, and `error_nodes_sample` / `poison_classes` |
+| `list_packages` | List packages (alias and raw names) with direct class counts, `is_default`, `filter`/`regex`, and pagination |
 | `list_classes` | List top-level or inner classes with zero-decompilation member counts, `package_filter`, and pagination |
-| `get_class_info` | Inspect class hierarchy, modifiers, fields, and method `short_id`s/flags (`is_native`, `is_abstract`, etc.) without decompiling |
-| `decompile_class` | Decompile a class to Java source with mode override, `start_line`/`max_lines`/`max_chars` pagination, structured JADX diagnostics, and `if_sha256` |
-| `decompile_method` | Slice decompiled Java source for one method with mode override, `body_status` (`recovered_body`, `declaration_only`, `partial_or_stub`, `source_unavailable`), pagination, and overload disambiguation |
-| `get_class_smali` | Disassemble Dalvik Smali (`dalvik_smali`) or JVM bytecode (`jvm_bytecode`) for a full class or single method with pagination |
-| `export_sources` | Batch-export Java sources, decoded resources, or a Gradle project to a directory or `.zip` |
+| `get_class_info` | Inspect class hierarchy, `class_kind` (`interface`/`enum`/`annotation`/`class`), `static final` `constant_value` literals, fields, and method `short_id`s with `members_offset`/`members_limit` pagination |
+| `decompile_class` | Decompile a class to Java source with mode override, per-class OOM containment, `inner_start_line`/`inner_end_line`, `start_line`/`max_lines`/`max_chars` pagination, structured JADX diagnostics, and `if_sha256` |
+| `decompile_method` | Slice decompiled Java source for one method with mode override, `body_status` (`recovered_body`, `declaration_only`, `partial_or_stub`, `source_unavailable`), `attached_comments`, pagination, and overload disambiguation |
+| `get_class_smali` | Disassemble Dalvik Smali (`dalvik_smali`) or JVM bytecode (`jvm_bytecode`) for a full class or single method (including `insn_offsets` metadata and pagination) |
+| `export_sources` | Batch-export Java sources, decoded resources, or a Gradle project to a directory or `.zip` with `total_bytes` reporting |
 
-### Resources, Search & Xrefs (7 tools)
+### Resources, Archive Inspection, Search & Xrefs (8 tools)
 
 | Tool | Purpose |
 | --- | --- |
-| `list_resources` | List archive resources and virtual `resources.arsc` XML subfiles |
-| `get_manifest` | Decode `AndroidManifest.xml` and extract SDKs, detailed permissions, application flags (`extractNativeLibs`, etc.), owner-scoped `<meta-data>`, and exported components |
-| `read_resource` | Read decoded binary XML, `resources.arsc` subfiles, text assets, or base64 slices (`max_bytes >= 1`, `page_sha256`, `resource_sha256`, binary `detected_format`) |
+| `inspect_archive` | Parse container-level APK Signing Block v2/v3 ID-value pairs (including NetEase CPS, Walle, VasDolly custom channel payloads), ZIP64/EOCD comments, root DEX/ABI summary, `STORED`/`DEFLATED` entry compression metadata, and nested `.apk`/`.zip`/`.jar` entries |
+| `list_resources` | List archive resources and virtual `resources.arsc` XML subfiles with validated `type_filter` |
+| `get_manifest` | Decode `AndroidManifest.xml` (with `include_xml=false` summary-only mode or line/char pagination) and extract SDKs, detailed permissions, application flags, structured `<intent-filter>` schemes/hosts/actions, and owner-scoped `<meta-data>` |
+| `read_resource` | Read decoded binary XML, `resources.arsc` subfiles, text assets, or base64 slices (`max_bytes >= 1`, `offset_out_of_range` guard, `page_sha256`, `resource_sha256`, binary `detected_format`) |
 | `search_classes_and_members` | Zero-decompilation declaration search over classes, methods, and fields with modifier `access_filter` and `max_scanned_classes` budget |
-| `search_code` | Search decompiled Java lines with package/class filters, line numbers, and declaration-aware enclosing method attribution |
+| `search_code` | Search decompiled Java lines with package/class filters, `class_offset`/`next_class_offset` budget-resume cursors, per-class error isolation, and declaration-aware enclosing method attribution |
 | `search_resources` | Search strings and tags across decoded `AndroidManifest.xml`, `resources.arsc` XMLs, layouts, and text assets (`max_resource_size_kb >= 1`) |
-| `get_xrefs` | Analyze class/field/method callers, method callees, external framework calls, multi-hop call graphs, overrides, and truncation cursors |
+| `get_xrefs` | Analyze class/field/method callers (with per-method scoped `line_numbers`), method callees, external framework calls, multi-hop call graphs, paginated `override_related_methods`, and truncation cursors |
 
 ### Renaming, Comments & Mappings (4 tools)
 
 | Tool | Purpose |
 | --- | --- |
-| `rename_symbol` | Rename a package, class, method (with optional override propagation), or field in memory (`reset=true` restores original) |
-| `comment_node` | Attach, update, or remove inline Java comments on classes, methods, fields, or instruction offsets |
-| `apply_mappings` | Import mappings (ProGuard, Tiny v1/v2, Enigma, SRG/XSRG, TSRG v1/v2, JAM, CSRG, Recaf Simple, JOBF) with auto-direction and `dry_run` |
-| `export_mappings` | Export active session renames in any of 12 standard mapping formats inline or to disk |
+| `rename_symbol` | Rename a package, class, method (with atomic override family propagation), or field in memory (`reset=true` atomically restores original names) |
+| `comment_node` | Attach, update, or remove inline Java comments on classes, methods, fields, or validated bytecode `insn_offset` locations |
+| `apply_mappings` | Import mappings (ProGuard, Tiny v1/v2, Enigma, SRG/XSRG, TSRG v1/v2, JAM, CSRG, Recaf Simple, JOBF) with member-aware auto-direction, `propagate_overrides`, post-apply verification, and `dry_run` |
+| `export_mappings` | Export renames (`scope='user'` default or `'all'`) in any of 12 standard mapping formats inline (`max_chars` bounded) or atomically to `output_path` (`include_content=false` by default when saving to disk) |
 
 ## License
 

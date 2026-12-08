@@ -96,6 +96,7 @@ _WORKER_TOOL_TIMEOUTS_SEC: dict[str, float] = {
     "get_class_smali": 90.0,
     "get_manifest": 90.0,
     "read_resource": 90.0,
+    "inspect_archive": 90.0,
     "search_classes_and_members": 90.0,
     "rename_symbol": 90.0,
     "comment_node": 90.0,

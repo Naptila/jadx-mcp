@@ -174,8 +174,9 @@ public final class McpRequestHandler {
             case "workspace_info", "list_packages", "list_classes", "get_class_info",
                     "list_resources" -> 30;
             case "decompile_class", "decompile_method", "get_class_smali",
-                    "get_manifest", "read_resource", "search_classes_and_members",
-                    "rename_symbol", "comment_node", "export_mappings" -> 90;
+                    "get_manifest", "read_resource", "inspect_archive",
+                    "search_classes_and_members", "rename_symbol",
+                    "comment_node", "export_mappings" -> 90;
             case "get_xrefs", "search_resources" -> 180;
             case "search_code", "apply_mappings" -> 300;
             case "export_sources" -> 1800;

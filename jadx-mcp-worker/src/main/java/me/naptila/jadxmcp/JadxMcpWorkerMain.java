@@ -22,6 +22,7 @@ import me.naptila.jadxmcp.mcp.tools.GetClassInfoTool;
 import me.naptila.jadxmcp.mcp.tools.GetClassSmaliTool;
 import me.naptila.jadxmcp.mcp.tools.GetManifestTool;
 import me.naptila.jadxmcp.mcp.tools.GetXrefsTool;
+import me.naptila.jadxmcp.mcp.tools.InspectArchiveTool;
 import me.naptila.jadxmcp.mcp.tools.ListClassesTool;
 import me.naptila.jadxmcp.mcp.tools.ListPackagesTool;
 import me.naptila.jadxmcp.mcp.tools.ListResourcesTool;
@@ -107,6 +108,7 @@ public final class JadxMcpWorkerMain {
                 new ListResourcesTool(sessionContext),
                 new GetManifestTool(sessionContext),
                 new ReadResourceTool(sessionContext),
+                new InspectArchiveTool(sessionContext),
                 new SearchClassesAndMembersTool(sessionContext),
                 new SearchCodeTool(sessionContext),
                 new SearchResourcesTool(sessionContext),
