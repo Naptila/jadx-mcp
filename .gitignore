@@ -25,7 +25,7 @@ __pycache__/
 .project
 .vscode/
 
-# Logs, Saves & Sample Binaries
+# Logs, Saves, Local References & Sample Binaries
 *.log
 *.ctxt
 *.jadx
@@ -33,4 +33,5 @@ __pycache__/
 *.aab
 *.xapk
 *.dex
+.ref/
 tmp/

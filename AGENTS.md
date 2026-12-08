@@ -6,7 +6,10 @@ This repository integrates with JADX 1.5+ via an unshaded headless Java Worker a
 
 - `jadx-mcp-worker/build.gradle` pins `jadxVersion` (`1.5.7`); it is the compile-time compatibility baseline.
 - The standalone `jadx-*-all.jar` selected via `JADX_JAR` (or discovered through `JADX_HOME` / `PATH`) is the runtime compatibility target.
-- [JADX's upstream repository](https://github.com/skylot/jadx) is a rolling reference. Verify version-sensitive APIs against the installed `jadx-*-all.jar` or pinned dependency and the build.
+- `.ref/jadx-src/` holds a gitignored, strictly **read-only** shallow clone of [upstream JADX](https://github.com/skylot/jadx) matching `jadxVersion` (`v1.5.7`). When inspecting JADX internals (`jadx-core`, `jadx-plugins`, `jadx-cli`, `jadx-gui`, etc.), always read `.java` sources directly under `.ref/jadx-src/` with file readers or `rg` — **never** run `javap` or decompile `jadx-*-all.jar`, and **never** edit, fork, or rebuild JADX itself. If `.ref/jadx-src/` is missing in a fresh checkout, populate it once via:
+  ```bash
+  git clone --depth 1 --branch v1.5.7 https://github.com/skylot/jadx.git .ref/jadx-src
+  ```
 - `tmp/` is ignored local scratch space. Never depend on its contents or commit sample binaries, APKs, DEX files, JARs, `.jadx` projects, generated output, or model notes.
 
 ## Project Structure
