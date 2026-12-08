@@ -11,11 +11,12 @@ import jadx.api.data.IJavaCodeRef;
 import jadx.api.data.impl.JadxCodeComment;
 import jadx.api.data.impl.JadxCodeRef;
 import jadx.api.data.impl.JadxNodeRef;
-import jadx.api.plugins.input.data.ICodeReader;
 import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
+import me.naptila.jadxmcp.mcp.util.JvmBytecodeOffsetScanner;
+import me.naptila.jadxmcp.mcp.util.JvmBytecodeOffsetScanner.MethodOffsetScan;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.ClassLookupResult;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.FieldLookupResult;
@@ -167,9 +168,14 @@ public final class CommentNodeTool implements McpTool {
                                 "Cannot attach insn_offset comment to an abstract or native method with no bytecode."
                         );
                     }
-                    ICodeReader reader = mthNode.getCodeReader();
-                    if (reader != null) {
-                        int unitsCount = reader.getUnitsCount();
+                    MethodOffsetScan probe = JvmBytecodeOffsetScanner.probeTargetOffset(
+                            session,
+                            cls,
+                            mthNode,
+                            insnOffset
+                    );
+                    if (probe != null) {
+                        int unitsCount = probe.codeUnitsCount();
                         if (unitsCount > 0 && insnOffset >= unitsCount) {
                             return ToolErrors.error(
                                     "invalid_insn_offset",
@@ -177,12 +183,9 @@ public final class CommentNodeTool implements McpTool {
                                             + " units); inspect valid insn_offsets via get_class_smali."
                             );
                         }
-                        if (session.getPoisonClass(cls.getRawName()) == null) {
-                            int[] probe = probeInstructionOffset(reader, insnOffset);
-                            if (probe != null) {
-                                exactInsnMatch = probe[0] == 1;
-                                nearestInsnOffset = probe[1] >= 0 ? probe[1] : null;
-                            }
+                        if (probe.hasInstructionOffsets()) {
+                            exactInsnMatch = probe.exactTargetMatch();
+                            nearestInsnOffset = probe.nearestTargetOffset() >= 0 ? probe.nearestTargetOffset() : null;
                         }
                     }
                 }
@@ -253,30 +256,5 @@ public final class CommentNodeTool implements McpTool {
                 ? (mutated ? "Removed comment on " + targetSummaryLabel + "." : "No existing comment to remove on " + targetSummaryLabel + ".")
                 : "Attached " + style.name().toLowerCase(Locale.ROOT) + " comment on " + targetSummaryLabel + ".";
         return McpTool.successResult(summary, structured);
-    }
-
-    private static int[] probeInstructionOffset(ICodeReader reader, int targetOffset) {
-        int[] exactAndNearest = {0, -1, Integer.MAX_VALUE};
-        try {
-            reader.copy().visitInstructions(insn -> {
-                if (insn != null) {
-                    int off = insn.getOffset();
-                    if (off == targetOffset) {
-                        exactAndNearest[0] = 1;
-                        exactAndNearest[1] = off;
-                        exactAndNearest[2] = 0;
-                    } else if (off >= 0) {
-                        int dist = Math.abs(off - targetOffset);
-                        if (dist < exactAndNearest[2]) {
-                            exactAndNearest[2] = dist;
-                            exactAndNearest[1] = off;
-                        }
-                    }
-                }
-            });
-            return new int[]{exactAndNearest[0], exactAndNearest[1]};
-        } catch (Throwable ignored) {
-            return null;
-        }
     }
 }

@@ -7,7 +7,6 @@ import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
 import jadx.api.JavaMethod;
 import jadx.api.plugins.input.data.IClassData;
-import jadx.api.plugins.input.data.ICodeReader;
 import jadx.core.dex.info.MethodInfo;
 import jadx.core.dex.nodes.MethodNode;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
@@ -15,6 +14,8 @@ import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.util.ConditionalReadSupport;
 import me.naptila.jadxmcp.mcp.util.Hashing;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
+import me.naptila.jadxmcp.mcp.util.JvmBytecodeOffsetScanner;
+import me.naptila.jadxmcp.mcp.util.JvmBytecodeOffsetScanner.MethodOffsetScan;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.ClassLookupResult;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.MethodLookupResult;
@@ -24,7 +25,6 @@ import me.naptila.jadxmcp.mcp.util.SourcePagingSupport.PageSlice;
 import me.naptila.jadxmcp.mcp.util.ToolArguments;
 import me.naptila.jadxmcp.mcp.util.ToolErrors;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -219,55 +219,29 @@ public final class GetClassSmaliTool implements McpTool {
     }
 
     private void populateMethodOffsetMetadata(JsonObject structured, JavaClass cls, MethodNode mthNode) {
-        if (mthNode == null || mthNode.isNoCode()) {
+        MethodOffsetScan scan = JvmBytecodeOffsetScanner.scanForMetadata(
+                session,
+                cls,
+                mthNode,
+                JvmBytecodeOffsetScanner.DEFAULT_MAX_SAMPLED_OFFSETS
+        );
+        if (scan == null) {
             structured.add("max_insn_offset", JsonNull.INSTANCE);
             return;
         }
-        ICodeReader reader = mthNode.getCodeReader();
-        if (reader == null) {
-            structured.add("max_insn_offset", JsonNull.INSTANCE);
-            return;
+        if (scan.codeUnitsCount() > 0) {
+            structured.addProperty("code_units_count", scan.codeUnitsCount());
         }
-        int unitsCount = reader.getUnitsCount();
-        if (unitsCount > 0) {
-            structured.addProperty("code_units_count", unitsCount);
-        }
-        if (session.getPoisonClass(cls.getRawName()) != null) {
-            structured.add("max_insn_offset", JsonNull.INSTANCE);
-            return;
-        }
-        List<Integer> offsets = new ArrayList<>();
-        int[] maxOffset = {-1};
-        int[] totalInsns = {0};
-        try {
-            reader.copy().visitInstructions(insn -> {
-                if (insn != null) {
-                    int off = insn.getOffset();
-                    if (off >= 0) {
-                        totalInsns[0]++;
-                        if (off > maxOffset[0]) {
-                            maxOffset[0] = off;
-                        }
-                        if (offsets.size() < 128) {
-                            offsets.add(off);
-                        }
-                    }
-                }
-            });
-            if (maxOffset[0] >= 0) {
-                structured.addProperty("insn_count", totalInsns[0]);
-                structured.addProperty("max_insn_offset", maxOffset[0]);
-                JsonArray arr = new JsonArray();
-                for (Integer off : offsets) {
-                    arr.add(off);
-                }
-                structured.add("insn_offsets", arr);
-                structured.addProperty("insn_offsets_truncated", totalInsns[0] > offsets.size());
-            } else {
-                structured.add("max_insn_offset", JsonNull.INSTANCE);
+        if (scan.hasInstructionOffsets()) {
+            structured.addProperty("insn_count", scan.insnCount());
+            structured.addProperty("max_insn_offset", scan.maxInsnOffset());
+            JsonArray arr = new JsonArray();
+            for (Integer off : scan.sampledOffsets()) {
+                arr.add(off);
             }
-        } catch (Throwable ignored) {
-            // Bytecode offset enumeration is best-effort (e.g. METHOD_HANDLE decoder edge cases).
+            structured.add("insn_offsets", arr);
+            structured.addProperty("insn_offsets_truncated", scan.offsetsTruncated());
+        } else {
             structured.add("max_insn_offset", JsonNull.INSTANCE);
         }
     }
