@@ -1,0 +1,167 @@
+import java.util.jar.JarFile
+import java.util.zip.ZipFile
+
+plugins {
+    id 'java'
+}
+
+group = 'me.naptila'
+version = '0.1.0'
+
+ext {
+    jadxVersion = '1.5.7'
+    workerMainClass = 'me.naptila.jadxmcp.JadxMcpWorkerMain'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+    sourceCompatibility = JavaVersion.VERSION_22
+    targetCompatibility = JavaVersion.VERSION_22
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+    google()
+}
+
+def resolveLocalJadxJar = {
+    def explicit = project.findProperty('jadxJar') ?: System.getenv('JADX_JAR')
+    if (explicit != null && !explicit.toString().isBlank()) {
+        File candidate = file(explicit.toString())
+        if (!candidate.isFile()) {
+            throw new GradleException("Configured JADX_JAR / -PjadxJar does not exist: ${candidate}")
+        }
+        return candidate
+    }
+    def jadxHome = System.getenv('JADX_HOME')
+    if (jadxHome != null && !jadxHome.isBlank()) {
+        File libDir = new File(jadxHome, 'lib')
+        if (libDir.isDirectory()) {
+            File[] matches = libDir.listFiles({ dir, name ->
+                name.startsWith('jadx-') && name.endsWith('-all.jar')
+            } as FilenameFilter)
+            if (matches != null && matches.length == 1) {
+                return matches[0]
+            }
+        }
+    }
+    return null
+}
+
+File localJadxJar = resolveLocalJadxJar()
+
+configurations {
+    jadxHeadlessRuntime {
+        canBeConsumed = false
+        canBeResolved = true
+        visible = false
+    }
+}
+
+dependencies {
+    if (localJadxJar != null) {
+        compileOnly files(localJadxJar)
+        jadxHeadlessRuntime files(localJadxJar)
+    } else {
+        compileOnly "io.github.skylot:jadx-core:${jadxVersion}"
+        compileOnly "io.github.skylot:jadx-cli:${jadxVersion}"
+        compileOnly "io.github.skylot:jadx-gui:${jadxVersion}"
+        compileOnly "io.github.skylot:jadx-rename-mappings:${jadxVersion}"
+        compileOnly 'com.google.code.gson:gson:2.11.0'
+        compileOnly 'org.slf4j:slf4j-api:2.0.16'
+        compileOnly 'net.fabricmc:mapping-io:0.7.1'
+
+        jadxHeadlessRuntime "io.github.skylot:jadx-core:${jadxVersion}"
+        jadxHeadlessRuntime "io.github.skylot:jadx-cli:${jadxVersion}"
+        jadxHeadlessRuntime "io.github.skylot:jadx-gui:${jadxVersion}"
+        jadxHeadlessRuntime "io.github.skylot:jadx-rename-mappings:${jadxVersion}"
+        jadxHeadlessRuntime "io.github.skylot:jadx-dex-input:${jadxVersion}"
+        jadxHeadlessRuntime "io.github.skylot:jadx-java-convert:${jadxVersion}"
+        jadxHeadlessRuntime "io.github.skylot:jadx-smali-input:${jadxVersion}"
+    }
+}
+
+tasks.named('processResources', ProcessResources) {
+    def props = [
+            workerVersion   : project.version.toString(),
+            jadxBuildVersion: project.ext.jadxVersion.toString()
+    ]
+    inputs.properties(props)
+    filesMatching('me/naptila/jadxmcp/build.properties') {
+        expand(props)
+    }
+}
+
+jar {
+    manifest {
+        attributes(
+                'Worker-Main-Class': project.ext.workerMainClass,
+                'Implementation-Title': project.name,
+                'Implementation-Version': project.version.toString(),
+                'Jadx-Build-Version': project.ext.jadxVersion.toString()
+        )
+    }
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+tasks.register('runJadxWorkerHeadless', JavaExec) {
+    dependsOn 'build'
+
+    File builtWorkerJar = tasks.named('jar').get().archiveFile.get().asFile
+    classpath = files(configurations.jadxHeadlessRuntime, builtWorkerJar)
+    mainClass = project.ext.workerMainClass
+
+    jvmArgs('-Djava.awt.headless=true')
+    systemProperty('jadx.mcp.port', System.getProperty('jadx.mcp.port', '0'))
+
+    def dataDir = System.getProperty(
+            'jadx.dataDir',
+            file("${layout.buildDirectory.get().asFile}/jadx-data/headless").absolutePath
+    )
+    args('--data-dir', dataDir)
+
+    def inputPath = System.getProperty('jadx.input')
+    if (inputPath != null && !inputPath.isBlank()) {
+        args('--input', inputPath)
+    }
+}
+
+tasks.register('verifyWorkerJar') {
+    dependsOn 'jar'
+
+    doLast {
+        File workerJar = tasks.named('jar').get().archiveFile.get().asFile
+        new JarFile(workerJar).withCloseable { JarFile jarFile ->
+            String manifestMain = jarFile.manifest?.mainAttributes?.getValue('Worker-Main-Class')
+            if (manifestMain != workerMainClass) {
+                throw new GradleException("Worker-Main-Class manifest attribute is invalid: ${manifestMain}")
+            }
+        }
+        new ZipFile(workerJar).withCloseable { ZipFile zip ->
+            String mainEntry = workerMainClass.replace('.', '/') + '.class'
+            if (zip.getEntry(mainEntry) == null) {
+                throw new GradleException("Worker main class entry is missing: ${mainEntry}")
+            }
+            if (zip.getEntry('me/naptila/jadxmcp/build.properties') == null) {
+                throw new GradleException('Worker build.properties resource is missing')
+            }
+            boolean containsShaded = zip.entries().find { entry ->
+                entry.name.startsWith('jadx/')
+                        || entry.name.startsWith('com/google/gson/')
+                        || entry.name.startsWith('org/slf4j/')
+                        || entry.name.startsWith('net/fabricmc/mappingio/')
+            } != null
+            if (containsShaded) {
+                throw new GradleException('Worker JAR must not shade JADX runtime dependencies')
+            }
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn 'verifyWorkerJar'
+}

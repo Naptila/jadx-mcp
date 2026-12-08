@@ -1,0 +1,177 @@
+package me.naptila.jadxmcp.mcp.tools;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import jadx.api.JadxDecompiler;
+import jadx.api.JavaClass;
+import jadx.core.dex.info.AccessInfo;
+import jadx.core.dex.info.FieldInfo;
+import jadx.core.dex.info.MethodInfo;
+import jadx.core.dex.instructions.args.ArgType;
+import jadx.core.dex.nodes.ClassNode;
+import jadx.core.dex.nodes.FieldNode;
+import jadx.core.dex.nodes.MethodNode;
+import me.naptila.jadxmcp.mcp.JadxSessionContext;
+import me.naptila.jadxmcp.mcp.McpTool;
+import me.naptila.jadxmcp.mcp.util.JsonSchemas;
+import me.naptila.jadxmcp.mcp.util.NodeLookupSupport;
+import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.ClassLookupResult;
+import me.naptila.jadxmcp.mcp.util.ToolArguments;
+import me.naptila.jadxmcp.mcp.util.ToolErrors;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Returns structural metadata (superclass, interfaces, fields, methods, inner classes) directly from
+ * {@link ClassNode} without triggering full Java decompilation.
+ */
+public final class GetClassInfoTool implements McpTool {
+    private static final Set<String> ALLOWED_ARGS = Set.of("class_name");
+    private final JadxSessionContext session;
+
+    public GetClassInfoTool(JadxSessionContext session) {
+        this.session = session;
+    }
+
+    @Override
+    public String name() {
+        return "get_class_info";
+    }
+
+    @Override
+    public String description() {
+        return "Inspect a class's hierarchy, access modifiers, inner classes, fields, and method short IDs/signatures without decompiling.";
+    }
+
+    @Override
+    public JsonObject inputSchema() {
+        Map<String, JsonObject> props = new LinkedHashMap<>();
+        props.put("class_name", JsonSchemas.nonEmptyString("Class name (dot, slash, descriptor, raw, or alias form)."));
+        return JsonSchemas.object(props, List.of("class_name"));
+    }
+
+    @Override
+    public JsonObject execute(JsonObject arguments) {
+        ToolArguments.rejectUnknown(arguments, ALLOWED_ARGS);
+        String className = ToolArguments.requiredString(arguments, "class_name");
+
+        JadxDecompiler decompiler = session.requireDecompiler();
+        ClassLookupResult lookup = NodeLookupSupport.findClass(decompiler, className);
+        if (!lookup.isFound()) {
+            return ToolErrors.notFoundWithSuggestions(
+                    "class_not_found",
+                    "Class not found: " + className,
+                    lookup.suggestions()
+            );
+        }
+
+        JavaClass cls = lookup.javaClass();
+        ClassNode node = cls.getClassNode();
+        ArgType superType = node.getSuperClass();
+
+        JsonArray interfaces = new JsonArray();
+        List<ArgType> ifaceList = node.getInterfaces();
+        if (ifaceList != null) {
+            for (ArgType iface : ifaceList) {
+                interfaces.add(String.valueOf(iface));
+            }
+        }
+
+        JsonArray innerClasses = new JsonArray();
+        for (ClassNode inner : node.getInnerClasses()) {
+            JsonObject innerObj = new JsonObject();
+            innerObj.addProperty("full_name", inner.getFullName());
+            innerObj.addProperty("display_name", inner.getAlias());
+            innerObj.addProperty("raw_name", inner.getRawName());
+            innerObj.addProperty("access_flags", inner.getAccessFlags().makeString(true).trim());
+            innerClasses.add(innerObj);
+        }
+
+        JsonArray fields = new JsonArray();
+        for (FieldNode fld : node.getFields()) {
+            FieldInfo info = fld.getFieldInfo();
+            AccessInfo acc = fld.getAccessFlags();
+            JsonObject fldObj = new JsonObject();
+            fldObj.addProperty("name", fld.getAlias());
+            fldObj.addProperty("display_name", fld.getAlias());
+            fldObj.addProperty("raw_name", info.getName());
+            fldObj.addProperty("short_id", info.getShortId());
+            fldObj.addProperty("type", String.valueOf(fld.getType()));
+            fldObj.addProperty("access_flags", acc.makeString(true).trim());
+            fldObj.addProperty("is_static", acc.isStatic());
+            fldObj.addProperty("is_final", acc.isFinal());
+            fields.add(fldObj);
+        }
+
+        JsonArray methods = new JsonArray();
+        for (MethodNode mth : node.getMethods()) {
+            MethodInfo info = mth.getMethodInfo();
+            AccessInfo acc = mth.getAccessFlags();
+            JsonObject mthObj = new JsonObject();
+            mthObj.addProperty("name", mth.getAlias());
+            mthObj.addProperty("display_name", mth.getAlias());
+            mthObj.addProperty("raw_name", info.getName());
+            mthObj.addProperty("short_id", info.getShortId());
+            mthObj.addProperty("signature", info.makeSignature(true));
+            mthObj.addProperty("return_type", String.valueOf(mth.getReturnType()));
+            JsonArray argTypes = new JsonArray();
+            List<ArgType> args = mth.getArgTypes();
+            if (args != null) {
+                for (ArgType arg : args) {
+                    argTypes.add(String.valueOf(arg));
+                }
+            }
+            mthObj.add("argument_types", argTypes);
+            mthObj.addProperty("access_flags", acc.makeString(true).trim());
+            mthObj.addProperty("is_constructor", mth.isConstructor());
+            mthObj.addProperty("is_class_init", info.isClassInit());
+            mthObj.addProperty("is_native", acc.isNative());
+            mthObj.addProperty("is_abstract", acc.isAbstract());
+            mthObj.addProperty("is_synthetic", acc.isSynthetic());
+            mthObj.addProperty("is_bridge", acc.isBridge());
+            mthObj.addProperty("no_code", mth.isNoCode());
+            methods.add(mthObj);
+        }
+
+        JsonObject structured = new JsonObject();
+        structured.addProperty("full_name", cls.getFullName());
+        structured.addProperty("display_name", node.getAlias());
+        structured.addProperty("raw_name", cls.getRawName());
+        structured.addProperty("package", cls.getPackage());
+        structured.addProperty("raw_package", node.getClassInfo().getPackage());
+        structured.addProperty("access_flags", node.getAccessFlags().makeString(true).trim());
+        if (superType != null) {
+            structured.addProperty("super_class", String.valueOf(superType));
+        } else {
+            structured.add("super_class", JsonNull.INSTANCE);
+        }
+        structured.add("interfaces", interfaces);
+        structured.addProperty("is_inner", node.isInner());
+        ClassNode declaring = node.getParentClass();
+        if (declaring != null && !declaring.equals(node)) {
+            structured.addProperty("declaring_class", declaring.getFullName());
+            structured.addProperty("declaring_raw_class", declaring.getRawName());
+        } else {
+            structured.add("declaring_class", JsonNull.INSTANCE);
+            structured.add("declaring_raw_class", JsonNull.INSTANCE);
+        }
+        structured.add("inner_classes", innerClasses);
+        structured.add("fields", fields);
+        structured.add("methods", methods);
+        structured.addProperty("dependencies_count", cls.getTotalDepsCount());
+
+        String summary = String.format(
+                "Class %s [raw: %s] (%d fields, %d methods, %d inner classes).",
+                cls.getFullName(),
+                cls.getRawName(),
+                fields.size(),
+                methods.size(),
+                innerClasses.size()
+        );
+        return McpTool.successResult(summary, structured);
+    }
+}

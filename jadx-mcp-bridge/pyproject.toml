@@ -1,0 +1,39 @@
+[project]
+name = "jadx-mcp-bridge"
+version = "0.1.0"
+description = "Client-neutral MCP stdio bridge for isolated headless JADX workers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "anyio>=4.4,<5",
+    "httpx>=0.27,<1",
+    "jsonschema>=4.20,<5",
+    "mcp>=1.27,<2",
+]
+
+[project.scripts]
+jadx-mcp-bridge = "main:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = [
+    "application",
+    "config",
+    "discovery",
+    "launcher",
+    "main",
+    "proxy",
+    "recovery",
+    "results",
+    "schema",
+    "server",
+    "sessions",
+    "tools",
+    "watchdog",
+    "worker",
+]

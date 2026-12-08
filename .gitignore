@@ -1,0 +1,36 @@
+# Gradle & Java
+.gradle/
+build/
+out/
+hs_err_pid*
+*.jar
+!jadx-mcp-worker/gradle/wrapper/gradle-wrapper.jar
+
+# Python & uv
+.venv/
+venv/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+
+# IDEs
+.idea/
+.idea_modules/
+*.iws
+*.iml
+.settings/
+.classpath
+.checkstyle
+.project
+.vscode/
+
+# Logs, Saves & Sample Binaries
+*.log
+*.ctxt
+*.jadx
+*.apk
+*.aab
+*.xapk
+*.dex
+tmp/
