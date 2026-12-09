@@ -670,13 +670,14 @@ public final class SafeDecompileSupport {
             RenameReasonAttr renameReasonAttr
     ) {
         static FieldStateSnapshot capture(FieldNode f) {
+            RenameReasonAttr rr = f.get(AType.RENAME_REASON);
             return new FieldStateSnapshot(
                     f,
                     f.getDefPosition(),
                     f.getAccessFlags(),
                     captureFlags(f),
                     f.get(AType.FIELD_REPLACE),
-                    f.get(AType.RENAME_REASON)
+                    rr != null ? new RenameReasonAttr(rr.getDescription()) : null
             );
         }
 
@@ -709,6 +710,7 @@ public final class SafeDecompileSupport {
             List<MethodNode> useIn
     ) {
         static MethodStateSnapshot capture(MethodNode m) {
+            RenameReasonAttr rr = m.get(AType.RENAME_REASON);
             return new MethodStateSnapshot(
                     m,
                     m.getDefPosition(),
@@ -717,7 +719,7 @@ public final class SafeDecompileSupport {
                     captureFlags(m),
                     m.get(AType.METHOD_INLINE),
                     m.get(AType.METHOD_REPLACE),
-                    m.get(AType.RENAME_REASON),
+                    rr != null ? new RenameReasonAttr(rr.getDescription()) : null,
                     new ArrayList<>(m.getUseIn())
             );
         }
@@ -771,6 +773,7 @@ public final class SafeDecompileSupport {
             for (MethodNode m : cls.getMethods()) {
                 methodSnaps.add(MethodStateSnapshot.capture(m));
             }
+            RenameReasonAttr rr = cls.get(AType.RENAME_REASON);
             return new ClassStateSnapshot(
                     cls.getState(),
                     cls.getDefPosition(),
@@ -778,7 +781,7 @@ public final class SafeDecompileSupport {
                     captureFlags(cls),
                     cls.get(AType.ANONYMOUS_CLASS),
                     cls.get(AType.INLINED),
-                    cls.get(AType.RENAME_REASON),
+                    rr != null ? new RenameReasonAttr(rr.getDescription()) : null,
                     new ArrayList<>(cls.getInlinedClasses()),
                     new ArrayList<>(cls.getCodegenDeps()),
                     new ArrayList<>(cls.getDependencies()),

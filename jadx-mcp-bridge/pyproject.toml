@@ -33,6 +33,7 @@ py-modules = [
     "schema",
     "server",
     "sessions",
+    "staging",
     "tools",
     "watchdog",
     "worker",
