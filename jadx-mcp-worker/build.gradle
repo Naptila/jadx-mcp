@@ -22,66 +22,43 @@ java {
 }
 
 repositories {
-    mavenLocal()
     mavenCentral()
-    google()
-}
-
-def resolveLocalJadxJar = {
-    def explicit = project.findProperty('jadxJar') ?: System.getenv('JADX_JAR')
-    if (explicit != null && !explicit.toString().isBlank()) {
-        File candidate = file(explicit.toString())
-        if (!candidate.isFile()) {
-            throw new GradleException("Configured JADX_JAR / -PjadxJar does not exist: ${candidate}")
-        }
-        return candidate
-    }
-    def jadxHome = System.getenv('JADX_HOME')
-    if (jadxHome != null && !jadxHome.isBlank()) {
-        File libDir = new File(jadxHome, 'lib')
-        if (libDir.isDirectory()) {
-            File[] matches = libDir.listFiles({ dir, name ->
-                name.startsWith('jadx-') && name.endsWith('-all.jar')
-            } as FilenameFilter)
-            if (matches != null && matches.length == 1) {
-                return matches[0]
+    exclusiveContent {
+        forRepository {
+            ivy {
+                name = 'JADX GitHub Releases'
+                url = uri('https://github.com/skylot/jadx/releases/download')
+                patternLayout {
+                    artifact 'v[revision]/[artifact]-[revision].[ext]'
+                }
+                metadataSources {
+                    artifact()
+                }
             }
         }
+        filter {
+            includeModule('io.github.skylot', 'jadx')
+        }
     }
-    return null
 }
-
-File localJadxJar = resolveLocalJadxJar()
 
 configurations {
-    jadxHeadlessRuntime {
+    jadxDist {
         canBeConsumed = false
         canBeResolved = true
-        visible = false
+        transitive = false
     }
 }
 
-dependencies {
-    if (localJadxJar != null) {
-        compileOnly files(localJadxJar)
-        jadxHeadlessRuntime files(localJadxJar)
-    } else {
-        compileOnly "io.github.skylot:jadx-core:${jadxVersion}"
-        compileOnly "io.github.skylot:jadx-cli:${jadxVersion}"
-        compileOnly "io.github.skylot:jadx-gui:${jadxVersion}"
-        compileOnly "io.github.skylot:jadx-rename-mappings:${jadxVersion}"
-        compileOnly 'com.google.code.gson:gson:2.11.0'
-        compileOnly 'org.slf4j:slf4j-api:2.0.16'
-        compileOnly 'net.fabricmc:mapping-io:0.7.1'
+def jadxBundleJar = files({
+    zipTree(configurations.jadxDist.singleFile).matching {
+        include "**/jadx-${jadxVersion}-all.jar"
+    }.singleFile
+})
 
-        jadxHeadlessRuntime "io.github.skylot:jadx-core:${jadxVersion}"
-        jadxHeadlessRuntime "io.github.skylot:jadx-cli:${jadxVersion}"
-        jadxHeadlessRuntime "io.github.skylot:jadx-gui:${jadxVersion}"
-        jadxHeadlessRuntime "io.github.skylot:jadx-rename-mappings:${jadxVersion}"
-        jadxHeadlessRuntime "io.github.skylot:jadx-dex-input:${jadxVersion}"
-        jadxHeadlessRuntime "io.github.skylot:jadx-java-convert:${jadxVersion}"
-        jadxHeadlessRuntime "io.github.skylot:jadx-smali-input:${jadxVersion}"
-    }
+dependencies {
+    jadxDist "io.github.skylot:jadx:${jadxVersion}@zip"
+    compileOnly jadxBundleJar
 }
 
 tasks.named('processResources', ProcessResources) {
@@ -112,7 +89,7 @@ tasks.register('runJadxWorkerHeadless', JavaExec) {
     dependsOn 'build'
 
     File builtWorkerJar = tasks.named('jar').get().archiveFile.get().asFile
-    classpath = files(configurations.jadxHeadlessRuntime, builtWorkerJar)
+    classpath = files(jadxBundleJar, builtWorkerJar)
     mainClass = project.ext.workerMainClass
 
     jvmArgs('-Djava.awt.headless=true')
