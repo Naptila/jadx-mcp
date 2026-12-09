@@ -38,8 +38,11 @@ import me.naptila.jadxmcp.mcp.util.ToolErrors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -124,7 +127,7 @@ public final class JadxMcpWorkerMain {
         ));
 
         CountDownLatch exitLatch = new CountDownLatch(1);
-        HealthHandler healthHandler = new HealthHandler(health, registry, coordinator);
+        HealthHandler healthHandler = new HealthHandler(health, registry, coordinator, sessionContext);
         SaveProjectHandler saveProjectHandler = new SaveProjectHandler(sessionContext);
 
         McpHttpServer[] serverRef = new McpHttpServer[1];
@@ -235,12 +238,17 @@ public final class JadxMcpWorkerMain {
         boolean replaceConsts = true;
         boolean inlineMethods = true;
         boolean inlineAnonymous = true;
+        boolean verifyDexChecksum = false;
+        List<Path> extraInputs = new ArrayList<>();
+        Path stagedRecipesFile = null;
 
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
             switch (flag) {
                 case "--data-dir" -> dataDir = Path.of(requireNext(args, ++i, flag));
                 case "--input" -> inputPath = Path.of(requireNext(args, ++i, flag));
+                case "--extra-input" -> extraInputs.add(Path.of(requireNext(args, ++i, flag)).toAbsolutePath().normalize());
+                case "--staged-recipes-file" -> stagedRecipesFile = Path.of(requireNext(args, ++i, flag)).toAbsolutePath().normalize();
                 case "--deobf" -> deobf = Boolean.parseBoolean(requireNext(args, ++i, flag));
                 case "--deobf-min" -> deobfMin = Integer.parseInt(requireNext(args, ++i, flag));
                 case "--deobf-max" -> deobfMax = Integer.parseInt(requireNext(args, ++i, flag));
@@ -254,6 +262,7 @@ public final class JadxMcpWorkerMain {
                 case "--replace-consts" -> replaceConsts = Boolean.parseBoolean(requireNext(args, ++i, flag));
                 case "--inline-methods" -> inlineMethods = Boolean.parseBoolean(requireNext(args, ++i, flag));
                 case "--inline-anonymous" -> inlineAnonymous = Boolean.parseBoolean(requireNext(args, ++i, flag));
+                case "--verify-dex-checksum" -> verifyDexChecksum = Boolean.parseBoolean(requireNext(args, ++i, flag));
                 default -> throw new IllegalArgumentException("Unknown Worker CLI argument: " + flag);
             }
         }
@@ -263,6 +272,22 @@ public final class JadxMcpWorkerMain {
         }
         if (inputPath != null && !Files.isRegularFile(inputPath)) {
             throw new IllegalArgumentException("--input does not name an existing regular file: " + inputPath);
+        }
+        for (Path extra : extraInputs) {
+            if (!Files.isRegularFile(extra)) {
+                throw new IllegalArgumentException("--extra-input does not name an existing regular file: " + extra);
+            }
+        }
+        String stagedRecipesJson = null;
+        if (stagedRecipesFile != null) {
+            if (!Files.isRegularFile(stagedRecipesFile)) {
+                throw new IllegalArgumentException("--staged-recipes-file does not exist: " + stagedRecipesFile);
+            }
+            try {
+                stagedRecipesJson = Files.readString(stagedRecipesFile, StandardCharsets.UTF_8);
+            } catch (IOException ex) {
+                throw new IllegalArgumentException("Failed to read --staged-recipes-file: " + ex.getMessage(), ex);
+            }
         }
         if (deobfMin < 0 || deobfMax < deobfMin || deobfMax > 512) {
             throw new IllegalArgumentException("invalid deobfuscation length bounds");
@@ -280,7 +305,10 @@ public final class JadxMcpWorkerMain {
                         threads,
                         replaceConsts,
                         inlineMethods,
-                        inlineAnonymous
+                        inlineAnonymous,
+                        verifyDexChecksum,
+                        List.copyOf(extraInputs),
+                        stagedRecipesJson
                 )
         );
     }

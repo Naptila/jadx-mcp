@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Sequence
 import os
 import re
 import time
@@ -116,6 +117,10 @@ class Session:
     last_memory: dict[str, Any] | None = None
     last_operation: str | None = None
     checkpoint_path: Path | None = None
+    loaded_inputs: tuple[str, ...] = ()
+    additional_inputs: tuple[str, ...] = ()
+    nested_archive_paths: tuple[str, ...] = ()
+    verify_dex_checksum: bool = False
 
     @property
     def effective_pid(self) -> int:
@@ -310,7 +315,7 @@ class PathReservations:
 
     def __init__(self, default_autosave_dir: Path | None = None) -> None:
         self._default_autosave_dir = default_autosave_dir
-        self._inputs: dict[str, Path] = {}
+        self._inputs: dict[str, frozenset[Path]] = {}
         self._targets: dict[Path, str] = {}
         self._managed_targets: dict[str, Path] = {}
         self._lock = anyio.Lock()
@@ -360,9 +365,14 @@ class PathReservations:
         autosave_path: str | Path | None = None,
         *,
         default_autosave_dir: Path | None = None,
+        extra_inputs: Sequence[str | Path] = (),
     ) -> ReservedPaths:
         """Validate and reserve canonical paths for a pending session."""
         canonical_input = self._canonical_input(input_path)
+        input_set: set[Path] = {canonical_input}
+        for extra in extra_inputs:
+            input_set.add(self._canonical_input(extra))
+        frozen_inputs = frozenset(input_set)
         if autosave_path is None:
             base_stem = clean_autosave_stem(canonical_input)
             default_name = f"{base_stem}.jadx-autosave-{sid}.jadx"
@@ -391,16 +401,17 @@ class PathReservations:
             label="autosave",
             require_jadx_ext=True,
         )
-        if canonical_output == canonical_input:
-            raise PathReservationError("autosave path aliases the input path")
+        if canonical_output in frozen_inputs:
+            raise PathReservationError("autosave path aliases an input path")
 
         async with self._lock:
-            owner = self._targets.get(canonical_input)
-            if owner is not None and owner != sid:
-                raise PathReservationError(
-                    "input path is reserved as another session's autosave"
-                )
-            if canonical_output in self._inputs.values():
+            for candidate_in in frozen_inputs:
+                owner = self._targets.get(candidate_in)
+                if owner is not None and owner != sid:
+                    raise PathReservationError(
+                        "input path is reserved as another session's autosave"
+                    )
+            if any(canonical_output in paths for paths in self._inputs.values()):
                 raise PathReservationError(
                     "autosave path aliases an active session input"
                 )
@@ -409,7 +420,7 @@ class PathReservations:
                 raise PathReservationError(
                     "autosave path is reserved by another session"
                 )
-            self._inputs[sid] = canonical_input
+            self._inputs[sid] = frozen_inputs
             self._targets[canonical_output] = sid
             self._managed_targets[sid] = canonical_output
         return ReservedPaths(canonical_input, canonical_output)
@@ -431,12 +442,12 @@ class PathReservations:
             require_jadx_ext=require_jadx_ext,
         )
         async with self._lock:
-            input_path = self._inputs.get(sid)
-            if input_path is None:
+            input_paths = self._inputs.get(sid)
+            if input_paths is None:
                 raise PathReservationError("session has no path reservation")
-            if canonical_output == input_path:
+            if canonical_output in input_paths:
                 raise PathReservationError("output path aliases the input path")
-            if canonical_output in self._inputs.values():
+            if any(canonical_output in paths for paths in self._inputs.values()):
                 raise PathReservationError(
                     "output path aliases an active session input"
                 )

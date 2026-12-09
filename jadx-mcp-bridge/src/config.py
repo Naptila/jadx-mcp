@@ -130,6 +130,7 @@ class BridgeConfig:
     session_root: Path
     recovery_dir: Path | None = None
     autosave_dir: Path | None = None
+    staged_inputs_dir: Path | None = None
     java_command: str = "java"
     max_sessions: int = 4
     worker_max_heap_mb: int | None = None
@@ -168,6 +169,12 @@ class BridgeConfig:
         if self.autosave_dir is not None:
             return self.autosave_dir
         return (self.session_root.parent / "autosave").resolve(strict=False)
+
+    @property
+    def effective_staged_inputs_dir(self) -> Path:
+        if self.staged_inputs_dir is not None:
+            return self.staged_inputs_dir
+        return (self.session_root.parent / "staged-inputs").resolve(strict=False)
 
     def validate(self) -> "BridgeConfig":
         """Return this configuration after validating launch-critical JARs and bounds."""
@@ -215,6 +222,8 @@ class BridgeConfig:
             raise ValueError("recovery directory must be absolute")
         if not self.effective_autosave_dir.is_absolute():
             raise ValueError("autosave directory must be absolute")
+        if not self.effective_staged_inputs_dir.is_absolute():
+            raise ValueError("staged inputs directory must be absolute")
         if not self.java_command:
             raise ValueError("JADX_JAVA_COMMAND must not be empty")
         if not 1 <= self.max_sessions <= 32:
@@ -277,12 +286,21 @@ class BridgeConfig:
                 strict=False
             )
 
+        staged_value = env.get("JADX_STAGED_INPUTS_DIR")
+        if staged_value:
+            staged_inputs_dir = Path(staged_value).expanduser().resolve(strict=False)
+        else:
+            staged_inputs_dir = (state_root / "jadx-mcp" / "staged-inputs").resolve(
+                strict=False
+            )
+
         config = cls(
             jadx_jar=jadx_jar,
             worker_jar=worker_jar,
             session_root=session_root,
             recovery_dir=recovery_dir,
             autosave_dir=autosave_dir,
+            staged_inputs_dir=staged_inputs_dir,
             java_command=env.get("JADX_JAVA_COMMAND", "java"),
             max_sessions=_bounded_int(
                 env, "JADX_MAX_SESSIONS", 4, minimum=1, maximum=32

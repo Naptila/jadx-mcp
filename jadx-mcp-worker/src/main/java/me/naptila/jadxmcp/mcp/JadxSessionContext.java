@@ -1,6 +1,9 @@
 package me.naptila.jadxmcp.mcp;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import jadx.api.DecompilationMode;
 import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
@@ -25,7 +28,9 @@ import me.naptila.jadxmcp.mcp.util.Hashing;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -46,6 +51,10 @@ import java.util.function.Supplier;
  * Owns the loaded {@link JadxDecompiler}, {@link JadxCodeData}, and {@code .jadx} project state for one Worker.
  */
 public final class JadxSessionContext implements AutoCloseable {
+    public static final String DEX_VERIFY_CHECKSUM_OPT = "dex-input.verify-checksum";
+    public static final String STAGED_RECIPES_OPT = "jadx-mcp.staged-inputs";
+    private static final Gson COMPACT_GSON = new Gson();
+
     private final AtomicBoolean open = new AtomicBoolean();
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final Map<String, PoisonClassRecord> poisonClasses = new ConcurrentHashMap<>();
@@ -64,6 +73,7 @@ public final class JadxSessionContext implements AutoCloseable {
     private volatile JadxDecompiler decompiler;
     private volatile Object cachedResourceIndex;
     private volatile ConstStorageSnapshot constStorageSnapshot;
+    private volatile String mergedStagedRecipesJson;
 
     public void load(Path inputPath, Path dataDir, OpenOptions options) throws IOException {
         Objects.requireNonNull(inputPath, "inputPath");
@@ -76,25 +86,49 @@ public final class JadxSessionContext implements AutoCloseable {
         boolean isProject = realInput.getFileName().toString()
                 .toLowerCase(Locale.ROOT)
                 .endsWith(".jadx");
+        List<Path> resolvedExtras = new ArrayList<>();
+        if (options.extraInputs() != null) {
+            for (Path extra : options.extraInputs()) {
+                if (extra != null) {
+                    resolvedExtras.add(extra.toRealPath());
+                }
+            }
+        }
+
         ProjectData loadedProject;
         List<Path> targetFiles;
         JadxCodeData initialCodeData;
+        boolean augmentedProject = false;
 
         if (isProject) {
             loadedProject = JadxProjectIo.load(realInput);
-            targetFiles = List.copyOf(loadedProject.getFiles());
+            LinkedHashSet<Path> mergedFiles = new LinkedHashSet<>(loadedProject.getFiles());
+            for (Path extra : resolvedExtras) {
+                if (mergedFiles.add(extra)) {
+                    augmentedProject = true;
+                }
+            }
+            targetFiles = List.copyOf(mergedFiles);
+            loadedProject.setFiles(new ArrayList<>(targetFiles));
             initialCodeData = loadedProject.getCodeData() != null
                     ? loadedProject.getCodeData()
                     : new JadxCodeData();
         } else {
             loadedProject = new ProjectData();
             loadedProject.setProjectVersion(2);
-            targetFiles = List.of(realInput);
+            LinkedHashSet<Path> mergedFiles = new LinkedHashSet<>();
+            mergedFiles.add(realInput);
+            mergedFiles.addAll(resolvedExtras);
+            targetFiles = List.copyOf(mergedFiles);
             loadedProject.setFiles(new ArrayList<>(targetFiles));
             initialCodeData = new JadxCodeData();
             initialCodeData.setRenames(new ArrayList<>());
             initialCodeData.setComments(new ArrayList<>());
             loadedProject.setCodeData(initialCodeData);
+        }
+
+        for (Path binaryPath : targetFiles) {
+            validateNotUnrepairedDexDump(binaryPath);
         }
 
         if (initialCodeData.getRenames() == null) {
@@ -129,6 +163,24 @@ public final class JadxSessionContext implements AutoCloseable {
         args.setOutDir(dataDir.resolve("out").toFile());
         args.setCodeData(initialCodeData);
 
+        Map<String, String> pluginOptions = new HashMap<>();
+        if (loadedProject.getPluginOptions() != null) {
+            pluginOptions.putAll(loadedProject.getPluginOptions());
+        }
+        pluginOptions.put(DEX_VERIFY_CHECKSUM_OPT, options.verifyDexChecksum() ? "yes" : "no");
+        String combinedRecipes = mergeRecipesJson(
+                pluginOptions.get(STAGED_RECIPES_OPT),
+                options.stagedRecipesJson()
+        );
+        if (combinedRecipes != null) {
+            pluginOptions.put(STAGED_RECIPES_OPT, combinedRecipes);
+        }
+        if (loadedProject.getPluginOptions() != null) {
+            loadedProject.getPluginOptions().clear();
+            loadedProject.getPluginOptions().putAll(pluginOptions);
+        }
+        args.setPluginOptions(pluginOptions);
+
         JadxDecompiler instance = new JadxDecompiler(args);
         try {
             instance.load();
@@ -157,10 +209,11 @@ public final class JadxSessionContext implements AutoCloseable {
         this.jadxArgs = args;
         this.decompiler = instance;
         this.constStorageSnapshot = snapshot;
+        this.mergedStagedRecipesJson = combinedRecipes;
         this.poisonClasses.clear();
         this.cachedMethodCfgPasses.clear();
         this.cachedResourceIndex = null;
-        this.dirty.set(false);
+        this.dirty.set(isProject && augmentedProject);
         this.open.set(true);
     }
 
@@ -210,6 +263,10 @@ public final class JadxSessionContext implements AutoCloseable {
 
     public OpenOptions openOptions() {
         return openOptions;
+    }
+
+    public String stagedRecipesJson() {
+        return mergedStagedRecipesJson;
     }
 
     public boolean isDirty() {
@@ -519,6 +576,15 @@ public final class JadxSessionContext implements AutoCloseable {
         snapshot.setProjectVersion(Math.max(2, snapshot.getProjectVersion()));
         snapshot.setFiles(new ArrayList<>(loadedBinaryPaths));
         snapshot.setCodeData(codeData);
+        if (snapshot.getPluginOptions() != null) {
+            snapshot.getPluginOptions().put(
+                    DEX_VERIFY_CHECKSUM_OPT,
+                    openOptions.verifyDexChecksum() ? "yes" : "no"
+            );
+            if (mergedStagedRecipesJson != null && !mergedStagedRecipesJson.isBlank()) {
+                snapshot.getPluginOptions().put(STAGED_RECIPES_OPT, mergedStagedRecipesJson);
+            }
+        }
 
         AtomicFileInstaller.Result installed = AtomicFileInstaller.install(
                 protectedInputPaths(),
@@ -549,6 +615,7 @@ public final class JadxSessionContext implements AutoCloseable {
         open.set(false);
         cachedResourceIndex = null;
         constStorageSnapshot = null;
+        mergedStagedRecipesJson = null;
         cachedMethodCfgPasses.clear();
         JadxDecompiler current = decompiler;
         decompiler = null;
@@ -590,6 +657,67 @@ public final class JadxSessionContext implements AutoCloseable {
             long recordedAtMillis
     ) {}
 
+    private static void validateNotUnrepairedDexDump(Path file) throws IOException {
+        byte[] header = new byte[44];
+        int totalRead = 0;
+        try (InputStream in = Files.newInputStream(file)) {
+            while (totalRead < header.length) {
+                int r = in.read(header, totalRead, header.length - totalRead);
+                if (r < 0) {
+                    break;
+                }
+                totalRead += r;
+            }
+        }
+        if (totalRead < 44) {
+            return;
+        }
+        boolean validDexMagic = (header[0] == 'd' && header[1] == 'e'
+                && (header[2] == 'x' || header[2] == 'y') && header[3] == '\n');
+        if (validDexMagic) {
+            return;
+        }
+        boolean leEndian = (header[0x28] == 0x78 && header[0x29] == 0x56
+                && header[0x2A] == 0x34 && header[0x2B] == 0x12);
+        boolean beEndian = (header[0x28] == 0x12 && header[0x29] == 0x34
+                && header[0x2A] == 0x56 && header[0x2B] == 0x78);
+        if (leEndian || beEndian) {
+            StringBuilder magicHex = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) {
+                magicHex.append(String.format("%02x", header[i] & 0xFF));
+            }
+            throw new IOException(
+                    "unrepaired_dex_dump: found DEX ENDIAN_CONSTANT at offset 0x28 with corrupt/zeroed magic 0x"
+                            + magicHex + " in " + file + "; repair the DEX header/CodeItems before loading."
+            );
+        }
+    }
+
+    private static String mergeRecipesJson(String existingJson, String incomingJson) {
+        JsonObject merged = new JsonObject();
+        mergeRecipeObject(merged, existingJson);
+        mergeRecipeObject(merged, incomingJson);
+        return merged.isEmpty() ? null : COMPACT_GSON.toJson(merged);
+    }
+
+    private static void mergeRecipeObject(JsonObject target, String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(rawJson);
+            if (parsed != null && parsed.isJsonObject()) {
+                for (Map.Entry<String, JsonElement> entry : parsed.getAsJsonObject().entrySet()) {
+                    if (entry.getValue() != null && entry.getValue().isJsonObject()) {
+                        target.add(entry.getKey(), entry.getValue());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Ignore malformed staging metadata without blocking workspace load.
+        }
+    }
+
     public record OpenOptions(
             boolean deobfuscate,
             int deobfMinLen,
@@ -599,7 +727,10 @@ public final class JadxSessionContext implements AutoCloseable {
             int threadsCount,
             boolean replaceConsts,
             boolean inlineMethods,
-            boolean inlineAnonymous
+            boolean inlineAnonymous,
+            boolean verifyDexChecksum,
+            List<Path> extraInputs,
+            String stagedRecipesJson
     ) {
         public OpenOptions(boolean deobfuscate,
                            int deobfMinLen,
@@ -616,13 +747,54 @@ public final class JadxSessionContext implements AutoCloseable {
                     threadsCount,
                     true,
                     true,
-                    true
+                    true,
+                    false,
+                    List.of(),
+                    null
+            );
+        }
+
+        public OpenOptions(boolean deobfuscate,
+                           int deobfMinLen,
+                           int deobfMaxLen,
+                           DecompilationMode decompilationMode,
+                           boolean showInconsistentCode,
+                           int threadsCount,
+                           boolean replaceConsts,
+                           boolean inlineMethods,
+                           boolean inlineAnonymous) {
+            this(
+                    deobfuscate,
+                    deobfMinLen,
+                    deobfMaxLen,
+                    decompilationMode,
+                    showInconsistentCode,
+                    threadsCount,
+                    replaceConsts,
+                    inlineMethods,
+                    inlineAnonymous,
+                    false,
+                    List.of(),
+                    null
             );
         }
 
         public static OpenOptions defaults() {
             int defaultThreads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
-            return new OpenOptions(false, 3, 64, DecompilationMode.AUTO, true, defaultThreads, true, true, true);
+            return new OpenOptions(
+                    false,
+                    3,
+                    64,
+                    DecompilationMode.AUTO,
+                    true,
+                    defaultThreads,
+                    true,
+                    true,
+                    true,
+                    false,
+                    List.of(),
+                    null
+            );
         }
     }
 

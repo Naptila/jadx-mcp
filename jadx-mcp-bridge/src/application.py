@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable
@@ -25,6 +26,13 @@ from sessions import (
     SessionCapacityError,
     SessionManager,
     SessionStateError,
+)
+from staging import (
+    MAX_ADDITIONAL_INPUTS,
+    MAX_NESTED_ARCHIVE_PATHS,
+    NestedArchiveError,
+    UnrepairedDexDumpError,
+    prepare_workspace_inputs,
 )
 from tools import LIFECYCLE_TOOLS, LifecycleToolService
 from watchdog import IdleWatchdog
@@ -61,11 +69,18 @@ class BridgeShutdownError(RuntimeError):
         )
 
 
-def _error_result(message: str, error_type: str) -> types.CallToolResult:
+def _error_result(
+    message: str,
+    error_type: str,
+    extra: dict[str, Any] | None = None,
+) -> types.CallToolResult:
     bounded = message[:1000]
+    structured: dict[str, Any] = {"error": error_type, "message": bounded}
+    if extra:
+        structured.update(extra)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=bounded)],
-        structuredContent={"error": error_type, "message": bounded},
+        structuredContent=structured,
         isError=True,
     )
 
@@ -340,6 +355,76 @@ class BridgeToolService:
                 "invalid_params",
             )
 
+        explicit_verify_dex = arguments.get("verify_dex_checksum")
+        if explicit_verify_dex is not None and not isinstance(explicit_verify_dex, bool):
+            return _error_result(
+                "verify_dex_checksum must be a boolean",
+                "invalid_params",
+            )
+
+        raw_additional = arguments.get("additional_inputs")
+        if raw_additional is not None:
+            if (
+                not isinstance(raw_additional, list)
+                or len(raw_additional) > MAX_ADDITIONAL_INPUTS
+                or any(
+                    not isinstance(item, str) or not item.strip() or "\x00" in item
+                    for item in raw_additional
+                )
+            ):
+                return _error_result(
+                    f"additional_inputs must be a list of at most {MAX_ADDITIONAL_INPUTS} non-empty absolute path strings",
+                    "invalid_params",
+                )
+
+        raw_nested = arguments.get("nested_archive_paths")
+        if raw_nested is not None:
+            if (
+                not isinstance(raw_nested, list)
+                or len(raw_nested) > MAX_NESTED_ARCHIVE_PATHS
+                or any(
+                    not isinstance(item, str) or not item.strip() or "\x00" in item
+                    for item in raw_nested
+                )
+            ):
+                return _error_result(
+                    f"nested_archive_paths must be a list of at most {MAX_NESTED_ARCHIVE_PATHS} non-empty archive entry strings",
+                    "invalid_params",
+                )
+
+        try:
+            prepared = prepare_workspace_inputs(
+                input_path,
+                raw_additional,
+                raw_nested,
+                self._config.effective_staged_inputs_dir,
+            )
+        except UnrepairedDexDumpError as error:
+            return _error_result(
+                str(error),
+                "unrepaired_dex_dump",
+                error.to_structured_extra(),
+            )
+        except NestedArchiveError as error:
+            return _error_result(str(error), error.error_code, error.extra)
+        except (OSError, ValueError) as error:
+            return _error_result(str(error), "open_failed")
+
+        effective_verify_dex = (
+            explicit_verify_dex
+            if explicit_verify_dex is not None
+            else (
+                prepared.inherited_verify_dex_checksum
+                if prepared.inherited_verify_dex_checksum is not None
+                else False
+            )
+        )
+        recipes_json = (
+            json.dumps(prepared.staged_recipes, ensure_ascii=False, separators=(",", ":"))
+            if prepared.staged_recipes
+            else None
+        )
+
         launch_opts = LaunchOptions(
             deobfuscate=deobfuscate,
             deobf_min_len=deobf_min_len,
@@ -349,6 +434,12 @@ class BridgeToolService:
             replace_consts=replace_consts,
             inline_methods=inline_methods,
             inline_anonymous=inline_anonymous,
+            verify_dex_checksum=effective_verify_dex,
+            extra_inputs=prepared.extra_inputs,
+            all_reserved_inputs=prepared.all_reserved_inputs,
+            additional_inputs=prepared.canonical_additional_inputs,
+            nested_archive_paths=prepared.normalized_nested_paths,
+            staged_recipes_json=recipes_json,
         )
 
         try:
@@ -387,6 +478,12 @@ class BridgeToolService:
                 },
                 isError=True,
             )
+        except UnrepairedDexDumpError as error:
+            return _error_result(
+                str(error),
+                "unrepaired_dex_dump",
+                error.to_structured_extra(),
+            )
         except (
             OSError,
             PathReservationError,
@@ -400,10 +497,15 @@ class BridgeToolService:
             for item in await self._sessions.snapshot()
             if item.sid != session.sid and item.input_path == session.input_path
         )
+        loaded_inputs_list = list(session.loaded_inputs) or [str(session.input_path)]
         structured: dict[str, Any] = {
             "database": session.sid,
             "state": session.state,
             "input_path": str(session.input_path),
+            "loaded_inputs": loaded_inputs_list,
+            "loaded_input_count": len(loaded_inputs_list),
+            "additional_inputs": list(session.additional_inputs),
+            "nested_archive_paths": list(session.nested_archive_paths),
             "autosave_path": (
                 str(session.autosave_path)
                 if session.autosave_path is not None
@@ -418,6 +520,7 @@ class BridgeToolService:
             "replace_consts": launch_opts.replace_consts,
             "inline_methods": launch_opts.inline_methods,
             "inline_anonymous": launch_opts.inline_anonymous,
+            "verify_dex_checksum": launch_opts.verify_dex_checksum,
             "launch_timeout_sec": self._config.launch_timeout_sec,
             "worker_max_heap_mb": self._config.worker_max_heap_mb,
         }
@@ -1058,10 +1161,16 @@ class BridgeToolService:
                 0.0,
                 session.idle_ttl_sec - (now - session.last_touched),
             )
+        loaded_inputs_list = list(session.loaded_inputs) or [str(session.input_path)]
         return {
             "database": session.sid,
             "state": state,
             "input_path": str(session.input_path),
+            "loaded_inputs": loaded_inputs_list,
+            "loaded_input_count": len(loaded_inputs_list),
+            "additional_inputs": list(session.additional_inputs),
+            "nested_archive_paths": list(session.nested_archive_paths),
+            "verify_dex_checksum": session.verify_dex_checksum,
             "autosave_path": (
                 str(session.autosave_path)
                 if session.autosave_path is not None

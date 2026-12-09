@@ -3,11 +3,13 @@ package me.naptila.jadxmcp.mcp.internal;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpRequestHandler;
 import me.naptila.jadxmcp.mcp.McpToolRegistry;
 import me.naptila.jadxmcp.mcp.WorkerHealth;
 import me.naptila.jadxmcp.mcp.WorkerOperationCoordinator;
 
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
@@ -22,16 +24,25 @@ public final class HealthHandler {
     private final WorkerHealth health;
     private final McpToolRegistry toolRegistry;
     private final WorkerOperationCoordinator operationCoordinator;
+    private final JadxSessionContext sessionContext;
 
     public HealthHandler(WorkerHealth health,
                          McpToolRegistry toolRegistry,
                          WorkerOperationCoordinator operationCoordinator) {
+        this(health, toolRegistry, operationCoordinator, null);
+    }
+
+    public HealthHandler(WorkerHealth health,
+                         McpToolRegistry toolRegistry,
+                         WorkerOperationCoordinator operationCoordinator,
+                         JadxSessionContext sessionContext) {
         this.health = Objects.requireNonNull(health, "health");
         this.toolRegistry = Objects.requireNonNull(toolRegistry, "toolRegistry");
         this.operationCoordinator = Objects.requireNonNull(
                 operationCoordinator,
                 "operationCoordinator"
         );
+        this.sessionContext = sessionContext;
     }
 
     public JsonObject get() {
@@ -53,6 +64,16 @@ public final class HealthHandler {
         result.addProperty("closing", closing);
         addNullableString(result, "expected_input_path", health.getExpectedInputPath());
         addNullableString(result, "input_path", health.getActualInputPath());
+        if (sessionContext != null && sessionContext.isOpen()) {
+            result.addProperty("workspace_dirty", sessionContext.isDirty());
+            JsonArray loadedFiles = new JsonArray();
+            for (Path p : sessionContext.loadedBinaryPaths()) {
+                loadedFiles.add(p.toString());
+            }
+            result.add("loaded_files", loadedFiles);
+        } else {
+            result.addProperty("workspace_dirty", false);
+        }
         health.getJadxRuntime().addTo(result);
         result.addProperty("schema_fingerprint", toolRegistry.schemaFingerprint());
         result.add("memory", WorkerMemoryTelemetry.sample());

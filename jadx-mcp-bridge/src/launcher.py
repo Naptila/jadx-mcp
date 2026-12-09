@@ -23,6 +23,7 @@ import httpx
 from anyio.abc import Process
 
 from config import WORKER_MAIN_CLASS, BridgeConfig
+from staging import check_unrepaired_dex_dump_prefix
 from sessions import (
     PathReservations,
     ReservedPaths,
@@ -124,6 +125,12 @@ class LaunchOptions:
     replace_consts: bool = True
     inline_methods: bool = True
     inline_anonymous: bool = True
+    verify_dex_checksum: bool = False
+    extra_inputs: tuple[Path, ...] = ()
+    all_reserved_inputs: tuple[Path, ...] = ()
+    additional_inputs: tuple[str, ...] = ()
+    nested_archive_paths: tuple[str, ...] = ()
+    staged_recipes_json: str | None = None
 
 
 def validate_jadx_runtime(
@@ -640,6 +647,7 @@ def validate_supported_input(input_path: Path) -> None:
         raise WorkerLaunchError("input file could not be read") from error
     if size == 0 or not prefix:
         raise WorkerLaunchError("input file is empty")
+    check_unrepaired_dex_dump_prefix(prefix, size, str(input_path))
     if any(prefix.startswith(magic) for magic in _SUPPORTED_INPUT_MAGIC_PREFIXES):
         return
     if zipfile.is_zipfile(input_path):
@@ -720,9 +728,12 @@ class WorkerLauncher:
                 input_path,
                 autosave_path,
                 default_autosave_dir=self._config.effective_autosave_dir,
+                extra_inputs=launch_opts.all_reserved_inputs,
             )
             if self._validate_input_format:
                 validate_supported_input(paths.input_path)
+                for extra_file in launch_opts.extra_inputs:
+                    validate_supported_input(extra_file)
             self._config.session_root.mkdir(
                 parents=True,
                 mode=0o700,
@@ -751,6 +762,16 @@ class WorkerLauncher:
                 data_dir = attempt_dir / "data"
                 data_dir.mkdir(parents=True, mode=0o700)
                 log_path = attempt_dir / "worker.log"
+                recipes_file: Path | None = None
+                if launch_opts.staged_recipes_json:
+                    recipes_file = attempt_dir / "staged-recipes.json"
+                    rec_fd = os.open(
+                        recipes_file,
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        0o600,
+                    )
+                    with os.fdopen(rec_fd, "w", encoding="utf-8", closefd=True) as rf:
+                        rf.write(launch_opts.staged_recipes_json)
                 port = self._port_allocator()
                 token = secrets.token_urlsafe(32)
                 command = self._command(
@@ -759,6 +780,7 @@ class WorkerLauncher:
                     paths.input_path,
                     launch_opts,
                     java_command=effective_java,
+                    staged_recipes_file=recipes_file,
                 )
                 environment = os.environ.copy()
                 environment["JADX_MCP_TOKEN"] = token
@@ -789,6 +811,15 @@ class WorkerLauncher:
                         self._config.effective_autosave_dir
                         / f"{clean_autosave_stem(paths.input_path)}.checkpoint-{sid}.jadx"
                     )
+                    raw_loaded = health.get("loaded_files")
+                    if isinstance(raw_loaded, list) and raw_loaded:
+                        loaded_inputs = tuple(str(item) for item in raw_loaded if isinstance(item, str))
+                    else:
+                        loaded_inputs = (
+                            str(paths.input_path),
+                            *(str(p) for p in launch_opts.extra_inputs),
+                        )
+                    initial_dirty = bool(health.get("workspace_dirty", False))
                     session = Session(
                         sid=sid,
                         process=process,
@@ -802,10 +833,15 @@ class WorkerLauncher:
                         last_touched=new_session_timestamp(),
                         idle_ttl_sec=ttl,
                         output_format=output_format,
+                        dirty=initial_dirty,
                         worker_pid=observed_worker[0],
                         worker_create_time=observed_worker[1],
                         last_memory=initial_memory,
                         checkpoint_path=checkpoint_path,
+                        loaded_inputs=loaded_inputs,
+                        additional_inputs=launch_opts.additional_inputs,
+                        nested_archive_paths=launch_opts.nested_archive_paths,
+                        verify_dex_checksum=launch_opts.verify_dex_checksum,
                     )
                     await self._sessions.activate(session)
                     activated = True
@@ -990,8 +1026,9 @@ class WorkerLauncher:
         options: LaunchOptions,
         *,
         java_command: str | None = None,
+        staged_recipes_file: Path | None = None,
     ) -> list[str]:
-        return [
+        cmd = [
             java_command or self._config.java_command,
             *self._config.worker_jvm_options,
             f"-Djadx.mcp.port={port}",
@@ -1018,7 +1055,14 @@ class WorkerLauncher:
             "true" if options.inline_methods else "false",
             "--inline-anonymous",
             "true" if options.inline_anonymous else "false",
+            "--verify-dex-checksum",
+            "true" if options.verify_dex_checksum else "false",
         ]
+        for extra in options.extra_inputs:
+            cmd.extend(["--extra-input", str(extra)])
+        if staged_recipes_file is not None:
+            cmd.extend(["--staged-recipes-file", str(staged_recipes_file)])
+        return cmd
 
     async def _wait_until_ready(
         self,

@@ -1,8 +1,10 @@
 package me.naptila.jadxmcp.mcp.tools;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import jadx.api.JadxDecompiler;
 import jadx.api.ResourceFile;
 import jadx.api.ResourceType;
@@ -94,6 +96,7 @@ public final class WorkspaceInfoTool implements McpTool {
         optionsObj.addProperty("replace_consts", opts.replaceConsts());
         optionsObj.addProperty("inline_methods", opts.inlineMethods());
         optionsObj.addProperty("inline_anonymous", opts.inlineAnonymous());
+        optionsObj.addProperty("verify_dex_checksum", opts.verifyDexChecksum());
         optionsObj.addProperty("threads_count", opts.threadsCount());
 
         int renameCount = session.codeData().getRenames().size();
@@ -103,6 +106,19 @@ public final class WorkspaceInfoTool implements McpTool {
         structured.addProperty("input_path", session.sessionInputPath().toString());
         structured.addProperty("opened_from_jadx_project", session.openedFromJadxProject());
         structured.add("loaded_files", loadedInputs);
+        structured.add("loaded_inputs", loadedInputs.deepCopy());
+        structured.addProperty("loaded_input_count", loadedInputs.size());
+        String recipesRaw = session.stagedRecipesJson();
+        if (recipesRaw != null && !recipesRaw.isBlank()) {
+            try {
+                JsonElement parsedRecipes = JsonParser.parseString(recipesRaw);
+                if (parsedRecipes != null && parsedRecipes.isJsonObject()) {
+                    structured.add("staged_inputs", parsedRecipes.getAsJsonObject());
+                }
+            } catch (RuntimeException ignored) {
+                // Ignore malformed staging metadata in summary view.
+            }
+        }
         structured.addProperty("jadx_version", runtimeInfo.jadxVersion());
         structured.addProperty("worker_build", runtimeInfo.workerBuild());
         structured.add("options", optionsObj);

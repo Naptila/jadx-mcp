@@ -30,7 +30,8 @@ LIFECYCLE_TOOLS = (
         name="jadx_open",
         description=(
             "Open an APK, DEX, JAR, AAR, AAB, XAPK, APKS, APKM, Smali, .class, or "
-            "JADX GUI .jadx project file in a new isolated headless JADX Worker session."
+            "JADX GUI .jadx project file in a new isolated headless JADX Worker session "
+            "(supports additional_inputs, nested_archive_paths, repaired DEX files, and pipeline toggles)."
         ),
         inputSchema=_object_schema(
             {
@@ -39,6 +40,33 @@ LIFECYCLE_TOOLS = (
                     "minLength": 1,
                     "description": (
                         "Absolute path to the target binary/archive or .jadx project file."
+                    ),
+                },
+                "additional_inputs": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "maxItems": 64,
+                    "description": (
+                        "Optional list of additional absolute host file paths (e.g. unpacked & repaired .dex files, "
+                        "split APKs, or patch JARs) merged into the unified workspace (and persisted on .jadx save) [maxItems: 64]."
+                    ),
+                },
+                "nested_archive_paths": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "maxItems": 64,
+                    "description": (
+                        "Optional list of archive-internal relative entry paths (e.g. 'assets/gbsdk.plugin.datalink.apk' "
+                        "or inner .jar/.dex/.zip/decrypted .bin) safely extracted into persistent content-addressed staging "
+                        "and mounted in the unified workspace [maxItems: 64]."
+                    ),
+                },
+                "verify_dex_checksum": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Verify DEX Adler32 header checksums on load; defaults to false so externally unpacked & repaired "
+                        ".dex files with stale Adler32 headers load cleanly [default: false]."
                     ),
                 },
                 "deobfuscate": {
