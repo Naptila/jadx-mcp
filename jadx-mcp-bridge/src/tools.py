@@ -71,6 +71,21 @@ LIFECYCLE_TOOLS = (
                     "default": True,
                     "description": "Emit best-effort inconsistent code when control-flow restructuring partially fails [default: true].",
                 },
+                "replace_consts": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Replace literal values with matching R.* and static final constants [default: true].",
+                },
+                "inline_methods": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Inline synthetic accessors and $r8$lambda$ helper methods [default: true].",
+                },
+                "inline_anonymous": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Inline anonymous and D8 $$ExternalSyntheticLambda classes [default: true].",
+                },
                 "autosave_path": {
                     "type": "string",
                     "minLength": 1,

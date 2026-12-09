@@ -12,6 +12,9 @@ import jadx.api.data.IJavaCodeRef;
 import jadx.api.data.IJavaNodeRef;
 import jadx.api.data.impl.JadxCodeData;
 import jadx.core.dex.attributes.AType;
+import jadx.core.dex.info.ConstStorage;
+import jadx.core.dex.nodes.ClassNode;
+import jadx.core.dex.nodes.IFieldInfoRef;
 import jadx.core.dex.visitors.IDexTreeVisitor;
 import jadx.gui.settings.data.ProjectData;
 import me.naptila.jadxmcp.mcp.internal.AtomicFileInstaller;
@@ -22,10 +25,12 @@ import me.naptila.jadxmcp.mcp.util.Hashing;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -58,6 +63,7 @@ public final class JadxSessionContext implements AutoCloseable {
     private volatile JadxArgs jadxArgs;
     private volatile JadxDecompiler decompiler;
     private volatile Object cachedResourceIndex;
+    private volatile ConstStorageSnapshot constStorageSnapshot;
 
     public void load(Path inputPath, Path dataDir, OpenOptions options) throws IOException {
         Objects.requireNonNull(inputPath, "inputPath");
@@ -114,6 +120,12 @@ public final class JadxSessionContext implements AutoCloseable {
         args.setDeobfuscationMaxLength(options.deobfMaxLen());
         args.setDecompilationMode(options.decompilationMode());
         args.setShowInconsistentCode(options.showInconsistentCode());
+        // Always load with replaceConsts=true first so ConstStorage has replaceEnabled=true and collects all
+        // static final constants & resource names; if workspace replace_consts=false, clear live ConstStorage
+        // after snapshotting so per-call replace_consts=true/false overrides can toggle cleanly in O(1).
+        args.setReplaceConsts(true);
+        args.setInlineMethods(options.inlineMethods());
+        args.setInlineAnonymousClasses(options.inlineAnonymous());
         args.setOutDir(dataDir.resolve("out").toFile());
         args.setCodeData(initialCodeData);
 
@@ -129,6 +141,11 @@ public final class JadxSessionContext implements AutoCloseable {
             throw ex;
         }
 
+        ConstStorageSnapshot snapshot = ConstStorageSnapshot.capture(instance.getRoot().getConstValues());
+        if (!options.replaceConsts()) {
+            snapshot.apply(instance.getRoot().getConstValues(), args, false);
+        }
+
         this.sessionInputPath = realInput;
         this.sessionDataDir = dataDir;
         this.loadedBinaryPaths = targetFiles;
@@ -139,6 +156,7 @@ public final class JadxSessionContext implements AutoCloseable {
         this.codeCache = lruCache;
         this.jadxArgs = args;
         this.decompiler = instance;
+        this.constStorageSnapshot = snapshot;
         this.poisonClasses.clear();
         this.cachedMethodCfgPasses.clear();
         this.cachedResourceIndex = null;
@@ -239,9 +257,24 @@ public final class JadxSessionContext implements AutoCloseable {
     }
 
     public Map<Integer, String> androidResourceNames() {
+        ConstStorageSnapshot snap = constStorageSnapshot;
+        if (snap != null) {
+            return snap.resourcesNames();
+        }
         JadxDecompiler current = requireDecompiler();
         Map<Integer, String> map = current.getRoot().getConstValues().getResourcesNames();
         return map != null ? map : Map.of();
+    }
+
+    public void applyReplaceConstsState(boolean enabled) {
+        JadxDecompiler current = requireDecompiler();
+        JadxArgs args = requireArgs();
+        ConstStorageSnapshot snap = constStorageSnapshot;
+        if (snap != null) {
+            snap.apply(current.getRoot().getConstValues(), args, enabled);
+        } else {
+            args.setReplaceConsts(enabled);
+        }
     }
 
     public Set<Path> protectedInputPaths() {
@@ -515,6 +548,7 @@ public final class JadxSessionContext implements AutoCloseable {
     public void close() {
         open.set(false);
         cachedResourceIndex = null;
+        constStorageSnapshot = null;
         cachedMethodCfgPasses.clear();
         JadxDecompiler current = decompiler;
         decompiler = null;
@@ -562,11 +596,97 @@ public final class JadxSessionContext implements AutoCloseable {
             int deobfMaxLen,
             DecompilationMode decompilationMode,
             boolean showInconsistentCode,
-            int threadsCount
+            int threadsCount,
+            boolean replaceConsts,
+            boolean inlineMethods,
+            boolean inlineAnonymous
     ) {
+        public OpenOptions(boolean deobfuscate,
+                           int deobfMinLen,
+                           int deobfMaxLen,
+                           DecompilationMode decompilationMode,
+                           boolean showInconsistentCode,
+                           int threadsCount) {
+            this(
+                    deobfuscate,
+                    deobfMinLen,
+                    deobfMaxLen,
+                    decompilationMode,
+                    showInconsistentCode,
+                    threadsCount,
+                    true,
+                    true,
+                    true
+            );
+        }
+
         public static OpenOptions defaults() {
             int defaultThreads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
-            return new OpenOptions(false, 3, 64, DecompilationMode.AUTO, true, defaultThreads);
+            return new OpenOptions(false, 3, 64, DecompilationMode.AUTO, true, defaultThreads, true, true, true);
+        }
+    }
+
+    private record ConstStorageSnapshot(
+            Map<Integer, String> resourcesNames,
+            Map<Object, IFieldInfoRef> globalConsts,
+            Map<ClassNode, Object> classValueStorages
+    ) {
+        @SuppressWarnings("unchecked")
+        static ConstStorageSnapshot capture(ConstStorage storage) {
+            Map<Integer, String> resCopy = storage.getResourcesNames() != null
+                    ? Map.copyOf(storage.getResourcesNames())
+                    : Map.of();
+            Map<Object, IFieldInfoRef> globalCopy = storage.getGlobalConstFields() != null
+                    ? new HashMap<>(storage.getGlobalConstFields())
+                    : Map.of();
+            Map<ClassNode, Object> classesCopy = Map.of();
+            Map<ClassNode, Object> liveClasses = accessLiveClassesMap(storage);
+            if (liveClasses != null && !liveClasses.isEmpty()) {
+                classesCopy = new HashMap<>(liveClasses);
+            }
+            return new ConstStorageSnapshot(resCopy, globalCopy, classesCopy);
+        }
+
+        void apply(ConstStorage storage, JadxArgs args, boolean enabled) {
+            args.setReplaceConsts(enabled);
+            if (enabled) {
+                storage.setResourcesNames(new HashMap<>(resourcesNames));
+                Map<Object, IFieldInfoRef> liveGlobal = storage.getGlobalConstFields();
+                if (liveGlobal != null) {
+                    liveGlobal.clear();
+                    liveGlobal.putAll(globalConsts);
+                }
+                Map<ClassNode, Object> liveClasses = accessLiveClassesMap(storage);
+                if (liveClasses != null) {
+                    liveClasses.clear();
+                    liveClasses.putAll(classValueStorages);
+                }
+            } else {
+                storage.setResourcesNames(new HashMap<>());
+                Map<Object, IFieldInfoRef> liveGlobal = storage.getGlobalConstFields();
+                if (liveGlobal != null) {
+                    liveGlobal.clear();
+                }
+                Map<ClassNode, Object> liveClasses = accessLiveClassesMap(storage);
+                if (liveClasses != null) {
+                    liveClasses.clear();
+                }
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private static Map<ClassNode, Object> accessLiveClassesMap(ConstStorage storage) {
+            try {
+                Field f = ConstStorage.class.getDeclaredField("classes");
+                f.setAccessible(true);
+                Object val = f.get(storage);
+                if (val instanceof Map<?, ?> m) {
+                    return (Map<ClassNode, Object>) m;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Fall back gracefully if a future JADX version renames ConstStorage.classes.
+            }
+            return null;
         }
     }
 }

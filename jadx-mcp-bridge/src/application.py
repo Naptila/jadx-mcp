@@ -325,12 +325,30 @@ class BridgeToolService:
                 "invalid_params",
             )
 
+        replace_consts = arguments.get("replace_consts", True)
+        if not isinstance(replace_consts, bool):
+            return _error_result("replace_consts must be a boolean", "invalid_params")
+
+        inline_methods = arguments.get("inline_methods", True)
+        if not isinstance(inline_methods, bool):
+            return _error_result("inline_methods must be a boolean", "invalid_params")
+
+        inline_anonymous = arguments.get("inline_anonymous", True)
+        if not isinstance(inline_anonymous, bool):
+            return _error_result(
+                "inline_anonymous must be a boolean",
+                "invalid_params",
+            )
+
         launch_opts = LaunchOptions(
             deobfuscate=deobfuscate,
             deobf_min_len=deobf_min_len,
             deobf_max_len=deobf_max_len,
             decompilation_mode=decompilation_mode.strip().lower(),
             show_inconsistent_code=show_inconsistent,
+            replace_consts=replace_consts,
+            inline_methods=inline_methods,
+            inline_anonymous=inline_anonymous,
         )
 
         try:
@@ -397,6 +415,9 @@ class BridgeToolService:
             "idle_ttl_sec": session.idle_ttl_sec,
             "deobfuscate": launch_opts.deobfuscate,
             "decompilation_mode": launch_opts.decompilation_mode,
+            "replace_consts": launch_opts.replace_consts,
+            "inline_methods": launch_opts.inline_methods,
+            "inline_anonymous": launch_opts.inline_anonymous,
             "launch_timeout_sec": self._config.launch_timeout_sec,
             "worker_max_heap_mb": self._config.worker_max_heap_mb,
         }

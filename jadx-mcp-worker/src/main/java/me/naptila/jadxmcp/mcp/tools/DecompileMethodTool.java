@@ -24,6 +24,8 @@ import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
 import me.naptila.jadxmcp.mcp.tools.DecompilationDiagnosticsSupport.DiagnosticsSummary;
 import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.DecompileOutcome;
+import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.EffectivePipelineOptions;
+import me.naptila.jadxmcp.mcp.tools.SafeDecompileSupport.PipelineOverrides;
 import me.naptila.jadxmcp.mcp.util.ConditionalReadSupport;
 import me.naptila.jadxmcp.mcp.util.Hashing;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
@@ -56,6 +58,9 @@ public final class DecompileMethodTool implements McpTool {
             "method_name",
             "method_short_id",
             "mode",
+            "replace_consts",
+            "inline_methods",
+            "inline_anonymous",
             "start_line",
             "max_lines",
             "max_chars",
@@ -96,6 +101,7 @@ public final class DecompileMethodTool implements McpTool {
                 "default",
                 "Decompilation mode ('default' uses session setting; 'simple' or 'fallback' recovers failed restructuring/instructions)."
         ));
+        SafeDecompileSupport.addPipelineSchemaProperties(props);
         SourcePagingSupport.addSchemaProperties(props);
         props.put(ConditionalReadSupport.ARGUMENT, ConditionalReadSupport.schemaProperty());
         return JsonSchemas.object(props, List.of("class_name"));
@@ -108,6 +114,7 @@ public final class DecompileMethodTool implements McpTool {
         String methodName = ToolArguments.optionalString(arguments, "method_name");
         String methodShortId = ToolArguments.optionalString(arguments, "method_short_id");
         String modeStr = ToolArguments.enumString(arguments, "mode", "default", MODES);
+        PipelineOverrides overrides = SafeDecompileSupport.parsePipelineOverrides(arguments);
         PageRequest pageRequest = SourcePagingSupport.parse(arguments);
         String ifSha256 = ConditionalReadSupport.parse(arguments);
 
@@ -150,9 +157,10 @@ public final class DecompileMethodTool implements McpTool {
         MethodNode mthNode = method.getMethodNode();
         MethodInfo info = mthNode.getMethodInfo();
         AccessInfo acc = mthNode.getAccessFlags();
-        JavaClass codeHost = DecompileClassTool.resolveCodeHost(cls);
+        EffectivePipelineOptions effectiveOpts = SafeDecompileSupport.resolveEffectiveOptions(session, modeStr, overrides);
+        JavaClass codeHost = SafeDecompileSupport.resolveCodeHost(cls, effectiveOpts);
 
-        DecompileOutcome outcome = SafeDecompileSupport.decompile(session, codeHost, modeStr, true);
+        DecompileOutcome outcome = SafeDecompileSupport.decompile(session, codeHost, modeStr, overrides, true);
         String effectiveMode = outcome.effectiveMode();
         ICodeInfo hostCodeInfo = outcome.codeInfo();
         String hostCode = outcome.source() != null ? outcome.source() : "";
@@ -218,6 +226,7 @@ public final class DecompileMethodTool implements McpTool {
         structured.addProperty("is_native", acc.isNative());
         structured.addProperty("is_abstract", acc.isAbstract());
         structured.addProperty("mode", effectiveMode);
+        structured.add("effective_options", SafeDecompileSupport.toEffectiveOptionsJson(outcome.effectiveOptions()));
         if (outcome.degradedFromMode() != null) {
             structured.addProperty("degraded_from_mode", outcome.degradedFromMode());
         }

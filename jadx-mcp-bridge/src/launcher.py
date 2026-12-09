@@ -121,6 +121,9 @@ class LaunchOptions:
     deobf_max_len: int = 64
     decompilation_mode: str = "auto"
     show_inconsistent_code: bool = True
+    replace_consts: bool = True
+    inline_methods: bool = True
+    inline_anonymous: bool = True
 
 
 def validate_jadx_runtime(
@@ -1009,6 +1012,12 @@ class WorkerLauncher:
             options.decompilation_mode.upper(),
             "--show-inconsistent",
             "true" if options.show_inconsistent_code else "false",
+            "--replace-consts",
+            "true" if options.replace_consts else "false",
+            "--inline-methods",
+            "true" if options.inline_methods else "false",
+            "--inline-anonymous",
+            "true" if options.inline_anonymous else "false",
         ]
 
     async def _wait_until_ready(

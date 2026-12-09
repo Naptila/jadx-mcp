@@ -232,6 +232,9 @@ public final class JadxMcpWorkerMain {
         DecompilationMode mode = DecompilationMode.AUTO;
         boolean showInconsistent = true;
         int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        boolean replaceConsts = true;
+        boolean inlineMethods = true;
+        boolean inlineAnonymous = true;
 
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
@@ -248,6 +251,9 @@ public final class JadxMcpWorkerMain {
                         requireNext(args, ++i, flag)
                 );
                 case "--threads" -> threads = Math.max(1, Math.min(32, Integer.parseInt(requireNext(args, ++i, flag))));
+                case "--replace-consts" -> replaceConsts = Boolean.parseBoolean(requireNext(args, ++i, flag));
+                case "--inline-methods" -> inlineMethods = Boolean.parseBoolean(requireNext(args, ++i, flag));
+                case "--inline-anonymous" -> inlineAnonymous = Boolean.parseBoolean(requireNext(args, ++i, flag));
                 default -> throw new IllegalArgumentException("Unknown Worker CLI argument: " + flag);
             }
         }
@@ -265,7 +271,17 @@ public final class JadxMcpWorkerMain {
         return new ParsedCli(
                 dataDir.toAbsolutePath().normalize(),
                 inputPath != null ? inputPath.toAbsolutePath().normalize() : null,
-                new OpenOptions(deobf, deobfMin, deobfMax, mode, showInconsistent, threads)
+                new OpenOptions(
+                        deobf,
+                        deobfMin,
+                        deobfMax,
+                        mode,
+                        showInconsistent,
+                        threads,
+                        replaceConsts,
+                        inlineMethods,
+                        inlineAnonymous
+                )
         );
     }
 

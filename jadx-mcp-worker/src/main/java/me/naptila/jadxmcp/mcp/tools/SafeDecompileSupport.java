@@ -5,37 +5,146 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import jadx.api.DecompilationMode;
 import jadx.api.ICodeInfo;
+import jadx.api.JadxArgs;
+import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
+import jadx.core.Jadx;
+import jadx.core.ProcessClass;
+import jadx.core.dex.attributes.AFlag;
+import jadx.core.dex.attributes.AType;
+import jadx.core.dex.attributes.AttrNode;
+import jadx.core.dex.attributes.nodes.AnonymousClassAttr;
+import jadx.core.dex.attributes.nodes.DecompileModeOverrideAttr;
+import jadx.core.dex.attributes.nodes.FieldReplaceAttr;
+import jadx.core.dex.attributes.nodes.InlinedAttr;
+import jadx.core.dex.attributes.nodes.MethodInlineAttr;
+import jadx.core.dex.attributes.nodes.MethodReplaceAttr;
+import jadx.core.dex.attributes.nodes.RenameReasonAttr;
+import jadx.core.dex.info.AccessInfo;
+import jadx.core.dex.instructions.InvokeCustomNode;
 import jadx.core.dex.nodes.ClassNode;
+import jadx.core.dex.nodes.FieldNode;
+import jadx.core.dex.nodes.InsnNode;
+import jadx.core.dex.nodes.MethodNode;
+import jadx.core.dex.nodes.ProcessState;
+import jadx.core.dex.nodes.RootNode;
+import jadx.core.dex.visitors.AbstractVisitor;
+import jadx.core.dex.visitors.AnonymousClassVisitor;
+import jadx.core.dex.visitors.IDexTreeVisitor;
+import jadx.core.dex.visitors.ProcessAnonymous;
+import jadx.core.dex.visitors.ProcessInstructionsVisitor;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
+import me.naptila.jadxmcp.mcp.JadxSessionContext.OpenOptions;
 import me.naptila.jadxmcp.mcp.JadxSessionContext.PoisonClassRecord;
 import me.naptila.jadxmcp.mcp.internal.BoundedLruCodeCache;
+import me.naptila.jadxmcp.mcp.util.JsonSchemas;
+import me.naptila.jadxmcp.mcp.util.ToolArguments;
 import me.naptila.jadxmcp.mcp.util.ToolErrors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Isolates single-class JADX decompilation from fatal {@link OutOfMemoryError} and {@link StackOverflowError}
- * spikes (such as {@code LookupSwitchDecoder} desynchronization after {@code METHOD_HANDLE} constants),
- * immediately unloading transient IR and preserving the live Worker session and user code-data.
+ * spikes and supports cache-isolated per-call pipeline overrides ({@code mode}, {@code replace_consts},
+ * {@code inline_methods}, {@code inline_anonymous}) without calling {@code deepUnload()} or mutating
+ * {@code @Override} / default {@link BoundedLruCodeCache} entries.
  */
 public final class SafeDecompileSupport {
     private static final Logger LOG = LoggerFactory.getLogger(SafeDecompileSupport.class);
     private static final double HIGH_HEAP_RATIO_FOR_GC = 0.82;
     private static final double SAFE_HEAP_RATIO_FOR_FALLBACK_RETRY = 0.70;
+    private static final Object OVERRIDE_PIPELINE_LOCK = new Object();
 
     private SafeDecompileSupport() {
+    }
+
+    public static void addPipelineSchemaProperties(Map<String, JsonObject> props) {
+        props.put("replace_consts", JsonSchemas.optionalBoolean(
+                "Optional per-call override for constant replacement (set false to suppress R.* and static final constant substitutions like Token.ASSIGN_BITXOR)."
+        ));
+        props.put("inline_methods", JsonSchemas.optionalBoolean(
+                "Optional per-call override for synthetic/accessor method inlining (set false to keep synthetic accessors and $r8$lambda$ helpers un-inlined)."
+        ));
+        props.put("inline_anonymous", JsonSchemas.optionalBoolean(
+                "Optional per-call override for anonymous and D8 $$ExternalSyntheticLambda class inlining (set false to emit explicit constructor calls)."
+        ));
+    }
+
+    public static PipelineOverrides parsePipelineOverrides(JsonObject arguments) {
+        Boolean replaceConsts = ToolArguments.optionalBoolean(arguments, "replace_consts");
+        Boolean inlineMethods = ToolArguments.optionalBoolean(arguments, "inline_methods");
+        Boolean inlineAnonymous = ToolArguments.optionalBoolean(arguments, "inline_anonymous");
+        return new PipelineOverrides(replaceConsts, inlineMethods, inlineAnonymous);
+    }
+
+    public static EffectivePipelineOptions resolveEffectiveOptions(JadxSessionContext session,
+                                                                   String requestedMode,
+                                                                   PipelineOverrides overrides) {
+        OpenOptions ws = session.openOptions();
+        PipelineOverrides ov = overrides != null ? overrides : PipelineOverrides.NONE;
+        DecompilationMode effectiveModeEnum = "default".equals(requestedMode)
+                ? ws.decompilationMode()
+                : DecompilationMode.valueOf(requestedMode.toUpperCase(Locale.ROOT));
+        String effectiveMode = effectiveModeEnum.name().toLowerCase(Locale.ROOT);
+        boolean replaceConsts = ov.replaceConsts() != null ? ov.replaceConsts() : ws.replaceConsts();
+        boolean inlineMethods = ov.inlineMethods() != null ? ov.inlineMethods() : ws.inlineMethods();
+        boolean inlineAnonymous = ov.inlineAnonymous() != null ? ov.inlineAnonymous() : ws.inlineAnonymous();
+        boolean customPipeline = !"default".equals(requestedMode)
+                || replaceConsts != ws.replaceConsts()
+                || inlineMethods != ws.inlineMethods()
+                || inlineAnonymous != ws.inlineAnonymous();
+        return new EffectivePipelineOptions(
+                effectiveModeEnum,
+                effectiveMode,
+                replaceConsts,
+                inlineMethods,
+                inlineAnonymous,
+                customPipeline
+        );
+    }
+
+    public static JavaClass resolveCodeHost(JavaClass requestedClass, EffectivePipelineOptions effective) {
+        ClassNode node = requestedClass.getClassNode();
+        if (!effective.inlineAnonymous() && node.isTopClass()) {
+            // Top-level D8 $$ExternalSyntheticLambda classes normally point getCodeParent() to their outer class
+            // via InlinedAttr; when inline_anonymous=false, they generate standalone top-level source.
+            return requestedClass;
+        }
+        if (!node.isInner()) {
+            JavaClass codeParent = requestedClass.getCodeParent();
+            if (codeParent != null && !codeParent.equals(requestedClass) && effective.inlineAnonymous()) {
+                return codeParent;
+            }
+            return requestedClass;
+        }
+        JavaClass parent = requestedClass.getCodeParent();
+        return parent != null ? parent : requestedClass.getTopParentClass();
     }
 
     public static DecompileOutcome decompile(JadxSessionContext session,
                                              JavaClass codeHost,
                                              String requestedMode,
                                              boolean allowFallbackRetry) {
-        String effectiveMode = "default".equals(requestedMode)
-                ? session.openOptions().decompilationMode().name().toLowerCase(Locale.ROOT)
-                : requestedMode.toLowerCase(Locale.ROOT);
+        return decompile(session, codeHost, requestedMode, PipelineOverrides.NONE, allowFallbackRetry);
+    }
+
+    public static DecompileOutcome decompile(JadxSessionContext session,
+                                             JavaClass codeHost,
+                                             String requestedMode,
+                                             PipelineOverrides overrides,
+                                             boolean allowFallbackRetry) {
+        EffectivePipelineOptions effective = resolveEffectiveOptions(session, requestedMode, overrides);
+        String effectiveMode = effective.mode();
         ClassNode clsNode = codeHost.getClassNode();
         String rawName = codeHost.getRawName();
 
@@ -43,6 +152,7 @@ public final class SafeDecompileSupport {
         if (poisoned != null && "bytecode_decode_oom".equals(poisoned.failureKind())) {
             return DecompileOutcome.failed(
                     effectiveMode,
+                    effective,
                     poisoned.failureKind(),
                     poisoned.reason(),
                     poisoned.stackHint(),
@@ -52,17 +162,24 @@ public final class SafeDecompileSupport {
 
         try {
             ICodeInfo codeInfo;
-            if ("default".equals(requestedMode)) {
+            if (!effective.cacheBypassed()) {
                 codeInfo = codeHost.getCodeInfo();
+            } else if (overrides == null || overrides.isEmpty()) {
+                // Pure mode-only override ('simple' / 'fallback' / 'auto' / 'restructure').
+                DecompilationMode overrideMode = effective.modeEnum();
+                if (overrideMode == DecompilationMode.SIMPLE || overrideMode == DecompilationMode.FALLBACK) {
+                    codeInfo = clsNode.decompileWithMode(overrideMode);
+                } else {
+                    codeInfo = decompileWithCustomPipeline(session, clsNode, effective);
+                }
             } else {
-                DecompilationMode override = DecompilationMode.valueOf(requestedMode.toUpperCase(Locale.ROOT));
-                codeInfo = clsNode.decompileWithMode(override);
+                codeInfo = decompileWithCustomPipeline(session, clsNode, effective);
             }
             String source = codeInfo != null && codeInfo.getCodeStr() != null ? codeInfo.getCodeStr() : "";
-            return DecompileOutcome.succeeded(codeInfo, source, effectiveMode, null);
+            return DecompileOutcome.succeeded(codeInfo, source, effectiveMode, null, effective);
         } catch (OutOfMemoryError oom) {
             String stackHint = summarizeTopFrames(oom, 8);
-            unloadTransientState(session, codeHost, true);
+            unloadTransientState(session, codeHost, true, !effective.cacheBypassed());
             boolean decodeDesync = isBytecodeDecoderDesync(stackHint);
             String failureKind = decodeDesync ? "bytecode_decode_oom" : "decompile_oom";
             String reason = decodeDesync
@@ -82,7 +199,7 @@ public final class SafeDecompileSupport {
                         stackHint,
                         System.currentTimeMillis()
                 ));
-                return DecompileOutcome.failed(effectiveMode, failureKind, reason, stackHint, true);
+                return DecompileOutcome.failed(effectiveMode, effective, failureKind, reason, stackHint, true);
             }
 
             if (allowFallbackRetry
@@ -92,10 +209,10 @@ public final class SafeDecompileSupport {
                     ICodeInfo fbInfo = clsNode.decompileWithMode(DecompilationMode.FALLBACK);
                     String fbSource = fbInfo != null && fbInfo.getCodeStr() != null ? fbInfo.getCodeStr() : "";
                     if (!fbSource.isBlank()) {
-                        return DecompileOutcome.succeeded(fbInfo, fbSource, "fallback", effectiveMode);
+                        return DecompileOutcome.succeeded(fbInfo, fbSource, "fallback", effectiveMode, effective);
                     }
                 } catch (OutOfMemoryError | StackOverflowError | RuntimeException retryErr) {
-                    unloadTransientState(session, codeHost, true);
+                    unloadTransientState(session, codeHost, true, !effective.cacheBypassed());
                 }
             }
 
@@ -107,10 +224,10 @@ public final class SafeDecompileSupport {
                     stackHint,
                     System.currentTimeMillis()
             ));
-            return DecompileOutcome.failed(effectiveMode, failureKind, reason, stackHint, true);
+            return DecompileOutcome.failed(effectiveMode, effective, failureKind, reason, stackHint, true);
         } catch (StackOverflowError soe) {
             String stackHint = summarizeTopFrames(soe, 6);
-            unloadTransientState(session, codeHost, false);
+            unloadTransientState(session, codeHost, false, !effective.cacheBypassed());
             String reason = "JADX hit deep recursion (StackOverflowError) while restructuring "
                     + codeHost.getFullName() + " (" + stackHint + ").";
             LOG.warn("Contained StackOverflowError while decompiling {}: {}", codeHost.getFullName(), stackHint);
@@ -119,10 +236,10 @@ public final class SafeDecompileSupport {
                     ICodeInfo fbInfo = clsNode.decompileWithMode(DecompilationMode.FALLBACK);
                     String fbSource = fbInfo != null && fbInfo.getCodeStr() != null ? fbInfo.getCodeStr() : "";
                     if (!fbSource.isBlank()) {
-                        return DecompileOutcome.succeeded(fbInfo, fbSource, "fallback", effectiveMode);
+                        return DecompileOutcome.succeeded(fbInfo, fbSource, "fallback", effectiveMode, effective);
                     }
                 } catch (OutOfMemoryError | StackOverflowError | RuntimeException retryErr) {
-                    unloadTransientState(session, codeHost, false);
+                    unloadTransientState(session, codeHost, false, !effective.cacheBypassed());
                 }
             }
             session.recordPoisonClass(new PoisonClassRecord(
@@ -133,12 +250,289 @@ public final class SafeDecompileSupport {
                     stackHint,
                     System.currentTimeMillis()
             ));
-            return DecompileOutcome.failed(effectiveMode, "decompile_stack_overflow", reason, stackHint, true);
+            return DecompileOutcome.failed(effectiveMode, effective, "decompile_stack_overflow", reason, stackHint, true);
         } catch (Exception | LinkageError ex) {
-            unloadTransientState(session, codeHost, false);
+            unloadTransientState(session, codeHost, false, !effective.cacheBypassed());
             String msg = ToolErrors.safeExceptionMessage(ex);
-            return DecompileOutcome.failed(effectiveMode, "decompile_exception", msg, ex.getClass().getSimpleName(), false);
+            return DecompileOutcome.failed(effectiveMode, effective, "decompile_exception", msg, ex.getClass().getSimpleName(), false);
         }
+    }
+
+    /**
+     * Executes an isolated one-off decompilation pass pipeline on {@code hostTopClass} without touching
+     * {@link BoundedLruCodeCache}, while snapshotting and restoring all pinned attributes, flags, aliases,
+     * dependencies, and {@code ConstStorage} maps across the class cluster.
+     */
+    private static ICodeInfo decompileWithCustomPipeline(JadxSessionContext session,
+                                                         ClassNode targetCls,
+                                                         EffectivePipelineOptions effective) {
+        ClassNode hostTop = targetCls.getTopParentClass();
+        JadxDecompiler decompiler = session.requireDecompiler();
+        RootNode root = decompiler.getRoot();
+        JadxArgs liveArgs = session.requireArgs();
+        OpenOptions wsOpts = session.openOptions();
+
+        synchronized (OVERRIDE_PIPELINE_LOCK) {
+            Set<ClassNode> cluster = collectOverrideCluster(hostTop, effective.inlineAnonymous());
+            Map<ClassNode, ClassStateSnapshot> snapshots = new LinkedHashMap<>();
+            for (ClassNode c : cluster) {
+                snapshots.put(c, ClassStateSnapshot.capture(c));
+            }
+
+            boolean savedReplaceConsts = liveArgs.isReplaceConsts();
+            boolean savedInlineMethods = liveArgs.isInlineMethods();
+            boolean savedInlineAnon = liveArgs.isInlineAnonymousClasses();
+            DecompilationMode savedMode = liveArgs.getDecompilationMode();
+
+            try {
+                // 1. Apply ConstStorage and JadxArgs settings for this call.
+                if (effective.replaceConsts() != wsOpts.replaceConsts() || savedReplaceConsts != effective.replaceConsts()) {
+                    session.applyReplaceConstsState(effective.replaceConsts());
+                }
+                liveArgs.setInlineMethods(effective.inlineMethods());
+                liveArgs.setInlineAnonymousClasses(effective.inlineAnonymous());
+                liveArgs.setDecompilationMode(effective.modeEnum());
+
+                // 2. Reset IR and adjust pre-decompile inline/anonymous markers across the target cluster.
+                for (ClassNode c : cluster) {
+                    c.unload();
+                    c.setState(ProcessState.NOT_LOADED);
+                }
+
+                if (!effective.inlineAnonymous()) {
+                    for (ClassNode c : cluster) {
+                        c.remove(AType.ANONYMOUS_CLASS);
+                        c.remove(AType.INLINED);
+                        if (!c.getInlinedClasses().isEmpty()) {
+                            c.getInlinedClasses().clear();
+                        }
+                        // Un-suppress anonymous/D8-lambda classes so they are emitted or referenced as explicit types.
+                        if (snapshots.get(c).hadAnonymousAttr() || c.getName().contains("$$ExternalSyntheticLambda")) {
+                            c.remove(AFlag.DONT_GENERATE);
+                        }
+                        for (MethodNode m : c.getMethods()) {
+                            m.remove(AFlag.ANONYMOUS_CONSTRUCTOR);
+                        }
+                        for (FieldNode f : c.getFields()) {
+                            f.remove(AFlag.INLINE_INSTANCE_FIELD);
+                            f.remove(AType.FIELD_REPLACE);
+                        }
+                    }
+                } else if (!wsOpts.inlineAnonymous()) {
+                    // Workspace opened with inline_anonymous=false, per-call override inline_anonymous=true.
+                    applyTemporaryAnonymousMarking(cluster);
+                }
+
+                if (!effective.inlineMethods()) {
+                    for (ClassNode c : cluster) {
+                        for (MethodNode m : c.getMethods()) {
+                            m.remove(AType.METHOD_INLINE);
+                            m.remove(AType.METHOD_REPLACE);
+                            m.remove(AFlag.METHOD_CANDIDATE_FOR_INLINE);
+                            if (m.getAccessFlags().isSynthetic() && !m.isNoCode()) {
+                                m.remove(AFlag.DONT_GENERATE);
+                            }
+                        }
+                    }
+                } else if (!wsOpts.inlineMethods()) {
+                    // Workspace opened with inline_methods=false, per-call override inline_methods=true.
+                    for (ClassNode c : cluster) {
+                        for (MethodNode m : c.getMethods()) {
+                            if (isEligibleForMethodInline(m, effective.inlineAnonymous())) {
+                                m.add(AFlag.METHOD_CANDIDATE_FOR_INLINE);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Build isolated ProcessClass pass pipeline (filtering out listener-duplicating visitors
+                // or AnonymousClassVisitor / InvokeCustom inline flags as requested).
+                List<IDexTreeVisitor> passes = buildOverridePasses(liveArgs, effective);
+                ProcessClass overrideProcessor = new ProcessClass(passes);
+                overrideProcessor.initPasses(root);
+
+                if (effective.modeEnum() == DecompilationMode.SIMPLE || effective.modeEnum() == DecompilationMode.FALLBACK) {
+                    hostTop.addAttr(new DecompileModeOverrideAttr(effective.modeEnum()));
+                }
+
+                // Process codegenDeps (e.g. inlined anonymous / D8 synthetic lambda classes) with the override pipeline first.
+                if (effective.inlineAnonymous()) {
+                    for (ClassNode dep : new ArrayList<>(hostTop.getCodegenDeps())) {
+                        if (dep != hostTop && cluster.contains(dep)) {
+                            overrideProcessor.forceProcess(dep.getTopParentClass());
+                        }
+                    }
+                    for (ClassNode inl : new ArrayList<>(hostTop.getInlinedClasses())) {
+                        ClassNode inlTop = inl.getTopParentClass();
+                        if (inlTop != hostTop && cluster.contains(inlTop)) {
+                            overrideProcessor.forceProcess(inlTop);
+                        }
+                    }
+                }
+
+                ICodeInfo result = overrideProcessor.forceGenerateCode(hostTop);
+                return result != null ? result : ICodeInfo.EMPTY;
+            } finally {
+                hostTop.remove(AType.DECOMPILE_MODE_OVERRIDE);
+                for (Map.Entry<ClassNode, ClassStateSnapshot> entry : snapshots.entrySet()) {
+                    try {
+                        entry.getKey().unload();
+                        entry.getValue().restore(entry.getKey());
+                    } catch (Throwable ignored) {
+                        // Best-effort per-class state restoration.
+                    }
+                }
+                liveArgs.setDecompilationMode(savedMode);
+                liveArgs.setInlineMethods(savedInlineMethods);
+                liveArgs.setInlineAnonymousClasses(savedInlineAnon);
+                try {
+                    session.applyReplaceConstsState(wsOpts.replaceConsts());
+                } catch (Throwable ignored) {
+                    liveArgs.setReplaceConsts(savedReplaceConsts);
+                }
+            }
+        }
+    }
+
+    private static List<IDexTreeVisitor> buildOverridePasses(JadxArgs baseArgs, EffectivePipelineOptions effective) {
+        JadxArgs passArgs = new JadxArgs();
+        passArgs.setDecompilationMode(effective.modeEnum());
+        passArgs.setDebugInfo(baseArgs.isDebugInfo());
+        passArgs.setCommentsLevel(baseArgs.getCommentsLevel());
+        passArgs.setExtractFinally(baseArgs.isExtractFinally());
+        passArgs.setInlineMethods(effective.inlineMethods());
+        passArgs.setInlineAnonymousClasses(effective.inlineAnonymous());
+        passArgs.setReplaceConsts(effective.replaceConsts());
+        passArgs.setRestoreSwitchOverString(baseArgs.isRestoreSwitchOverString());
+        passArgs.setUseKotlinMethodsForVarNames(baseArgs.getUseKotlinMethodsForVarNames());
+        passArgs.setShowInconsistentCode(baseArgs.isShowInconsistentCode());
+        passArgs.setUseImports(baseArgs.isUseImports());
+        passArgs.setRespectBytecodeAccModifiers(baseArgs.isRespectBytecodeAccModifiers());
+
+        List<IDexTreeVisitor> rawPasses = Jadx.getPassesList(passArgs);
+        List<IDexTreeVisitor> filtered = new ArrayList<>(rawPasses.size() + 1);
+        for (IDexTreeVisitor visitor : rawPasses) {
+            if (!effective.inlineAnonymous() && visitor instanceof AnonymousClassVisitor) {
+                continue;
+            }
+            filtered.add(visitor);
+            if ((!effective.inlineMethods() || !effective.inlineAnonymous())
+                    && visitor instanceof ProcessInstructionsVisitor) {
+                filtered.add(new DisableInvokeCustomInlineVisitor());
+            }
+        }
+        return filtered;
+    }
+
+    private static Set<ClassNode> collectOverrideCluster(ClassNode hostTop, boolean effectiveInlineAnonymous) {
+        Set<ClassNode> cluster = new LinkedHashSet<>();
+        addClassWithInnersAndInlined(hostTop, cluster);
+        for (ClassNode dep : hostTop.getCodegenDeps()) {
+            addClassWithInnersAndInlined(dep.getTopParentClass(), cluster);
+        }
+        for (ClassNode dep : hostTop.getDependencies()) {
+            String shortName = dep.getClassInfo().getShortName();
+            if (dep.contains(AType.ANONYMOUS_CLASS)
+                    || dep.getAccessFlags().isSynthetic()
+                    || shortName.contains("$")) {
+                addClassWithInnersAndInlined(dep.getTopParentClass(), cluster);
+            }
+        }
+        if (effectiveInlineAnonymous) {
+            // Also include direct callee classes of hostTop methods that could be synthetic lambdas or accessors.
+            for (ClassNode existing : new ArrayList<>(cluster)) {
+                for (MethodNode mth : existing.getMethods()) {
+                    for (MethodNode used : mth.getUsed()) {
+                        ClassNode usedTop = used.getTopParentClass();
+                        if (usedTop != null && (usedTop.getAccessFlags().isSynthetic()
+                                || usedTop.getClassInfo().getShortName().contains("$"))) {
+                            addClassWithInnersAndInlined(usedTop, cluster);
+                        }
+                    }
+                }
+            }
+        }
+        return cluster;
+    }
+
+    private static void addClassWithInnersAndInlined(ClassNode cls, Set<ClassNode> sink) {
+        if (cls == null || !sink.add(cls)) {
+            return;
+        }
+        for (ClassNode inner : cls.getInnerClasses()) {
+            addClassWithInnersAndInlined(inner, sink);
+        }
+        for (ClassNode inlined : cls.getInlinedClasses()) {
+            addClassWithInnersAndInlined(inlined, sink);
+            if (inlined.getTopParentClass() != inlined) {
+                addClassWithInnersAndInlined(inlined.getTopParentClass(), sink);
+            }
+        }
+    }
+
+    private static boolean isEligibleForMethodInline(MethodNode mth, boolean inlineAnonymous) {
+        if (mth.isNoCode() || mth.contains(AFlag.DONT_GENERATE)) {
+            return false;
+        }
+        AccessInfo af = mth.getAccessFlags();
+        boolean isSynthetic = af.isSynthetic() || mth.getName().contains("$");
+        if (!isSynthetic) {
+            return false;
+        }
+        return af.isStatic() || (mth.isConstructor() && inlineAnonymous);
+    }
+
+    private static void applyTemporaryAnonymousMarking(Set<ClassNode> cluster) {
+        try {
+            Method procMth = ProcessAnonymous.class.getDeclaredMethod("processClass", ClassNode.class);
+            procMth.setAccessible(true);
+            for (ClassNode c : cluster) {
+                procMth.invoke(null, c);
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // Best-effort anonymous marking when workspace was opened with inline_anonymous=false.
+        }
+    }
+
+    /**
+     * Prevents {@code CustomLambdaCall} from hiding synthetic {@code lambda$...} methods and inlining
+     * {@link InvokeCustomNode} bodies when {@code inline_methods=false} or {@code inline_anonymous=false}.
+     */
+    private static final class DisableInvokeCustomInlineVisitor extends AbstractVisitor {
+        @Override
+        public void visit(MethodNode mth) {
+            InsnNode[] insns = mth.getInstructions();
+            if (insns == null) {
+                return;
+            }
+            for (InsnNode insn : insns) {
+                if (insn instanceof InvokeCustomNode custom && custom.isInlineInsn()) {
+                    custom.setInlineInsn(false);
+                    InsnNode callInsn = custom.getCallInsn();
+                    if (callInsn != null) {
+                        MethodNode target = mth.root().resolveMethod(custom.getImplMthInfo());
+                        if (target != null) {
+                            target.remove(AFlag.DONT_GENERATE);
+                        }
+                    }
+                    for (MethodNode sibling : mth.getParentClass().getMethods()) {
+                        if (sibling.getAccessFlags().isSynthetic()) {
+                            sibling.remove(AFlag.DONT_GENERATE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public static JsonObject toEffectiveOptionsJson(EffectivePipelineOptions opts) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("mode", opts.mode());
+        obj.addProperty("replace_consts", opts.replaceConsts());
+        obj.addProperty("inline_methods", opts.inlineMethods());
+        obj.addProperty("inline_anonymous", opts.inlineAnonymous());
+        obj.addProperty("cache_bypassed", opts.cacheBypassed());
+        return obj;
     }
 
     /**
@@ -146,24 +540,37 @@ public final class SafeDecompileSupport {
      * {@code ClassNode.deepUnload()} (which would destroy {@code @Override} and {@code RenameReasonAttr}).
      */
     public static void unloadTransientState(JadxSessionContext session, JavaClass cls, boolean checkHeapPressure) {
+        unloadTransientState(session, cls, checkHeapPressure, true);
+    }
+
+    public static void unloadTransientState(JadxSessionContext session,
+                                            JavaClass cls,
+                                            boolean checkHeapPressure,
+                                            boolean evictDefaultCache) {
         if (cls != null) {
             try {
                 ClassNode node = cls.getClassNode();
                 node.unload();
-                node.unloadFromCache();
+                if (evictDefaultCache) {
+                    node.unloadFromCache();
+                }
             } catch (Throwable ignored) {
                 // Best-effort IR unload.
             }
-            BoundedLruCodeCache cache = session.codeCache();
-            if (cache != null) {
-                cache.remove(cls.getFullName());
-                cache.remove(cls.getRawName());
+            if (evictDefaultCache) {
+                BoundedLruCodeCache cache = session.codeCache();
+                if (cache != null) {
+                    cache.remove(cls.getFullName());
+                    cache.remove(cls.getRawName());
+                }
             }
         }
         if (checkHeapPressure && currentHeapRatio() >= HIGH_HEAP_RATIO_FOR_GC) {
-            BoundedLruCodeCache cache = session.codeCache();
-            if (cache != null) {
-                cache.clear();
+            if (evictDefaultCache) {
+                BoundedLruCodeCache cache = session.codeCache();
+                if (cache != null) {
+                    cache.clear();
+                }
             }
             System.gc();
         }
@@ -232,12 +639,239 @@ public final class SafeDecompileSupport {
         return (double) used / (double) max;
     }
 
+    private static EnumSet<AFlag> captureFlags(AttrNode node) {
+        EnumSet<AFlag> set = EnumSet.noneOf(AFlag.class);
+        for (AFlag flag : AFlag.values()) {
+            if (node.contains(flag)) {
+                set.add(flag);
+            }
+        }
+        return set;
+    }
+
+    private static void restoreFlags(AttrNode node, EnumSet<AFlag> saved) {
+        for (AFlag flag : AFlag.values()) {
+            if (saved.contains(flag)) {
+                if (!node.contains(flag)) {
+                    node.add(flag);
+                }
+            } else if (node.contains(flag)) {
+                node.remove(flag);
+            }
+        }
+    }
+
+    private record FieldStateSnapshot(
+            FieldNode field,
+            int defPos,
+            AccessInfo accessFlags,
+            EnumSet<AFlag> flags,
+            FieldReplaceAttr fieldReplaceAttr,
+            RenameReasonAttr renameReasonAttr
+    ) {
+        static FieldStateSnapshot capture(FieldNode f) {
+            return new FieldStateSnapshot(
+                    f,
+                    f.getDefPosition(),
+                    f.getAccessFlags(),
+                    captureFlags(f),
+                    f.get(AType.FIELD_REPLACE),
+                    f.get(AType.RENAME_REASON)
+            );
+        }
+
+        void restore() {
+            field.setDefPosition(defPos);
+            field.setAccessFlags(accessFlags);
+            restoreFlags(field, flags);
+            if (fieldReplaceAttr != null) {
+                field.addAttr(fieldReplaceAttr);
+            } else {
+                field.remove(AType.FIELD_REPLACE);
+            }
+            if (renameReasonAttr != null) {
+                field.addAttr(renameReasonAttr);
+            } else {
+                field.remove(AType.RENAME_REASON);
+            }
+        }
+    }
+
+    private record MethodStateSnapshot(
+            MethodNode method,
+            int defPos,
+            String alias,
+            AccessInfo accessFlags,
+            EnumSet<AFlag> flags,
+            MethodInlineAttr inlineAttr,
+            MethodReplaceAttr replaceAttr,
+            RenameReasonAttr renameReasonAttr,
+            List<MethodNode> useIn
+    ) {
+        static MethodStateSnapshot capture(MethodNode m) {
+            return new MethodStateSnapshot(
+                    m,
+                    m.getDefPosition(),
+                    m.getMethodInfo().getAlias(),
+                    m.getAccessFlags(),
+                    captureFlags(m),
+                    m.get(AType.METHOD_INLINE),
+                    m.get(AType.METHOD_REPLACE),
+                    m.get(AType.RENAME_REASON),
+                    new ArrayList<>(m.getUseIn())
+            );
+        }
+
+        void restore() {
+            method.setDefPosition(defPos);
+            method.getMethodInfo().setAlias(alias);
+            method.setAccessFlags(accessFlags);
+            restoreFlags(method, flags);
+            if (inlineAttr != null) {
+                method.addAttr(inlineAttr);
+            } else {
+                method.remove(AType.METHOD_INLINE);
+            }
+            if (replaceAttr != null) {
+                method.addAttr(replaceAttr);
+            } else {
+                method.remove(AType.METHOD_REPLACE);
+            }
+            if (renameReasonAttr != null) {
+                method.addAttr(renameReasonAttr);
+            } else {
+                method.remove(AType.RENAME_REASON);
+            }
+            method.setUseIn(new ArrayList<>(useIn));
+        }
+    }
+
+    private record ClassStateSnapshot(
+            ProcessState state,
+            int defPos,
+            AccessInfo accessFlags,
+            EnumSet<AFlag> flags,
+            AnonymousClassAttr anonymousAttr,
+            InlinedAttr inlinedAttr,
+            RenameReasonAttr renameReasonAttr,
+            List<ClassNode> inlinedClasses,
+            List<ClassNode> codegenDeps,
+            List<ClassNode> dependencies,
+            List<ClassNode> useIn,
+            List<MethodNode> useInMth,
+            List<FieldStateSnapshot> fields,
+            List<MethodStateSnapshot> methods
+    ) {
+        static ClassStateSnapshot capture(ClassNode cls) {
+            List<FieldStateSnapshot> fieldSnaps = new ArrayList<>(cls.getFields().size());
+            for (FieldNode f : cls.getFields()) {
+                fieldSnaps.add(FieldStateSnapshot.capture(f));
+            }
+            List<MethodStateSnapshot> methodSnaps = new ArrayList<>(cls.getMethods().size());
+            for (MethodNode m : cls.getMethods()) {
+                methodSnaps.add(MethodStateSnapshot.capture(m));
+            }
+            return new ClassStateSnapshot(
+                    cls.getState(),
+                    cls.getDefPosition(),
+                    cls.getAccessFlags(),
+                    captureFlags(cls),
+                    cls.get(AType.ANONYMOUS_CLASS),
+                    cls.get(AType.INLINED),
+                    cls.get(AType.RENAME_REASON),
+                    new ArrayList<>(cls.getInlinedClasses()),
+                    new ArrayList<>(cls.getCodegenDeps()),
+                    new ArrayList<>(cls.getDependencies()),
+                    new ArrayList<>(cls.getUseIn()),
+                    new ArrayList<>(cls.getUseInMth()),
+                    fieldSnaps,
+                    methodSnaps
+            );
+        }
+
+        boolean hadAnonymousAttr() {
+            return anonymousAttr != null;
+        }
+
+        void restore(ClassNode cls) {
+            // Unloaded classes should return to GENERATED_AND_UNLOADED or NOT_LOADED so subsequent default
+            // decompilations never assume unloaded IR is still resident in PROCESS_COMPLETE state.
+            ProcessState restoredState = (state == ProcessState.PROCESS_COMPLETE || state == ProcessState.PROCESS_STARTED || state == ProcessState.LOADED)
+                    ? ProcessState.NOT_LOADED
+                    : state;
+            cls.setState(restoredState);
+            cls.setDefPosition(defPos);
+            cls.setAccessFlags(accessFlags);
+            restoreFlags(cls, flags);
+
+            if (anonymousAttr != null) {
+                cls.addAttr(anonymousAttr);
+            } else {
+                cls.remove(AType.ANONYMOUS_CLASS);
+            }
+            if (inlinedAttr != null) {
+                cls.addAttr(inlinedAttr);
+            } else {
+                cls.remove(AType.INLINED);
+            }
+            if (renameReasonAttr != null) {
+                cls.addAttr(renameReasonAttr);
+            } else {
+                cls.remove(AType.RENAME_REASON);
+            }
+
+            if (!cls.getInlinedClasses().isEmpty() || !inlinedClasses.isEmpty()) {
+                if (!cls.getInlinedClasses().isEmpty()) {
+                    cls.getInlinedClasses().clear();
+                    cls.getInlinedClasses().addAll(inlinedClasses);
+                } else {
+                    for (ClassNode inl : inlinedClasses) {
+                        cls.addInlinedClass(inl);
+                    }
+                }
+            }
+            cls.setCodegenDeps(new ArrayList<>(codegenDeps));
+            cls.setDependencies(new ArrayList<>(dependencies));
+            cls.setUseIn(new ArrayList<>(useIn));
+            cls.setUseInMth(new ArrayList<>(useInMth));
+
+            for (FieldStateSnapshot f : fields) {
+                f.restore();
+            }
+            for (MethodStateSnapshot m : methods) {
+                m.restore();
+            }
+        }
+    }
+
+    public record PipelineOverrides(
+            Boolean replaceConsts,
+            Boolean inlineMethods,
+            Boolean inlineAnonymous
+    ) {
+        public static final PipelineOverrides NONE = new PipelineOverrides(null, null, null);
+
+        public boolean isEmpty() {
+            return replaceConsts == null && inlineMethods == null && inlineAnonymous == null;
+        }
+    }
+
+    public record EffectivePipelineOptions(
+            DecompilationMode modeEnum,
+            String mode,
+            boolean replaceConsts,
+            boolean inlineMethods,
+            boolean inlineAnonymous,
+            boolean cacheBypassed
+    ) {}
+
     public record DecompileOutcome(
             boolean ok,
             ICodeInfo codeInfo,
             String source,
             String effectiveMode,
             String degradedFromMode,
+            EffectivePipelineOptions effectiveOptions,
             String failureKind,
             String errorMessage,
             String stackHint,
@@ -246,16 +880,40 @@ public final class SafeDecompileSupport {
         static DecompileOutcome succeeded(ICodeInfo codeInfo,
                                           String source,
                                           String effectiveMode,
-                                          String degradedFromMode) {
-            return new DecompileOutcome(true, codeInfo, source, effectiveMode, degradedFromMode, null, null, null, false);
+                                          String degradedFromMode,
+                                          EffectivePipelineOptions effectiveOptions) {
+            return new DecompileOutcome(
+                    true,
+                    codeInfo,
+                    source,
+                    effectiveMode,
+                    degradedFromMode,
+                    effectiveOptions,
+                    null,
+                    null,
+                    null,
+                    false
+            );
         }
 
         static DecompileOutcome failed(String effectiveMode,
+                                       EffectivePipelineOptions effectiveOptions,
                                        String failureKind,
                                        String errorMessage,
                                        String stackHint,
                                        boolean poisoned) {
-            return new DecompileOutcome(false, null, "", effectiveMode, null, failureKind, errorMessage, stackHint, poisoned);
+            return new DecompileOutcome(
+                    false,
+                    null,
+                    "",
+                    effectiveMode,
+                    null,
+                    effectiveOptions,
+                    failureKind,
+                    errorMessage,
+                    stackHint,
+                    poisoned
+            );
         }
     }
 }

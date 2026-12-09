@@ -91,6 +91,9 @@ public final class WorkspaceInfoTool implements McpTool {
         optionsObj.addProperty("deobf_max_len", opts.deobfMaxLen());
         optionsObj.addProperty("decompilation_mode", opts.decompilationMode().name());
         optionsObj.addProperty("show_inconsistent_code", opts.showInconsistentCode());
+        optionsObj.addProperty("replace_consts", opts.replaceConsts());
+        optionsObj.addProperty("inline_methods", opts.inlineMethods());
+        optionsObj.addProperty("inline_anonymous", opts.inlineAnonymous());
         optionsObj.addProperty("threads_count", opts.threadsCount());
 
         int renameCount = session.codeData().getRenames().size();
