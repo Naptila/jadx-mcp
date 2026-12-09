@@ -528,12 +528,21 @@ public final class GetMethodCfgTool implements McpTool {
         }
 
         // Collect all switch tables across the method (even outside the paginated blocks slice).
+        Map<BlockNode, SwitchRegion> switchRegionsByHeader = new LinkedHashMap<>();
+        if ("region".equals(mode) && mthNode.getRegion() != null) {
+            collectSwitchRegions(mthNode.getRegion(), switchRegionsByHeader, 0);
+        }
         JsonArray switchesArr = new JsonArray();
         Map<BlockNode, JsonObject> switchByBlock = new LinkedHashMap<>();
         for (BlockNode block : allBlocks) {
             SwitchInsn sw = findSwitchInsn(block);
+            SwitchRegion swReg = switchRegionsByHeader.get(block);
             if (sw != null) {
-                JsonObject swObj = serializeSwitchInsn(block, sw, allBlocks);
+                JsonObject swObj = serializeSwitchInsn(block, sw, allBlocks, swReg);
+                switchesArr.add(swObj);
+                switchByBlock.put(block, swObj);
+            } else if (swReg != null) {
+                JsonObject swObj = serializeSwitchRegionOnly(block, swReg);
                 switchesArr.add(swObj);
                 switchByBlock.put(block, swObj);
             }
@@ -557,13 +566,15 @@ public final class GetMethodCfgTool implements McpTool {
         CharBudget budget = new CharBudget(maxChars);
         int totalBlocks = allBlocks.size();
         int sliceEnd = Math.min(totalBlocks, blocksOffset + maxBlocks);
-        List<BlockNode> slice = blocksOffset < totalBlocks ? allBlocks.subList(blocksOffset, sliceEnd) : List.of();
 
         JsonArray blocksArr = new JsonArray();
         boolean charsTruncated = false;
-        int actualSliceEnd = blocksOffset;
+        int actualSliceEnd = Math.min(blocksOffset, totalBlocks);
 
-        for (BlockNode block : slice) {
+        // Note: mthNode.getBasicBlocks() is a jadx.core.utils.ImmutableList after BlockFinisher,
+        // whose subList(int, int) throws UnsupportedOperationException. Always index via get(idx).
+        for (int idx = blocksOffset; idx < sliceEnd; idx++) {
+            BlockNode block = allBlocks.get(idx);
             ToolCancellation.checkCancelled();
             if (blocksArr.size() > 0 && budget.exhaustedForBlocks(includeDot)) {
                 charsTruncated = true;
@@ -581,7 +592,7 @@ public final class GetMethodCfgTool implements McpTool {
                     maxInsnsPerBlock,
                     budget
             ));
-            actualSliceEnd++;
+            actualSliceEnd = idx + 1;
         }
         if (budget.wasTruncated()) {
             charsTruncated = true;
@@ -761,7 +772,10 @@ public final class GetMethodCfgTool implements McpTool {
         return obj;
     }
 
-    private static JsonObject serializeSwitchInsn(BlockNode ownerBlock, SwitchInsn sw, List<BlockNode> allBlocks) {
+    private static JsonObject serializeSwitchInsn(BlockNode ownerBlock,
+                                                  SwitchInsn sw,
+                                                  List<BlockNode> allBlocks,
+                                                  SwitchRegion swReg) {
         JsonObject obj = new JsonObject();
         obj.addProperty("block_id", blockId(ownerBlock));
         if (sw.getOffset() >= 0) {
@@ -829,7 +843,95 @@ public final class GetMethodCfgTool implements McpTool {
         obj.addProperty("total_cases", totalCases);
         obj.addProperty("cases_truncated", casesTruncated);
         obj.add("cases", casesArr);
+        if (swReg != null) {
+            JsonArray regionCases = serializeRestoredRegionCases(swReg);
+            if (!regionCases.isEmpty()) {
+                obj.add("region_cases", regionCases);
+            }
+        }
         return obj;
+    }
+
+    private static JsonObject serializeSwitchRegionOnly(BlockNode headerBlock, SwitchRegion swReg) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("block_id", blockId(headerBlock));
+        obj.add("insn_offset", headerBlock.getStartOffset() >= 0
+                ? new com.google.gson.JsonPrimitive(headerBlock.getStartOffset())
+                : JsonNull.INSTANCE);
+        obj.addProperty("packed", false);
+        obj.add("default_target_block", JsonNull.INSTANCE);
+        obj.add("default_target_offset", JsonNull.INSTANCE);
+        JsonArray regionCases = serializeRestoredRegionCases(swReg);
+        obj.addProperty("total_cases", regionCases.size());
+        obj.addProperty("cases_truncated", false);
+        obj.add("cases", regionCases);
+        obj.add("region_cases", regionCases);
+        return obj;
+    }
+
+    private static JsonArray serializeRestoredRegionCases(SwitchRegion swReg) {
+        JsonArray out = new JsonArray();
+        int count = 0;
+        for (SwitchRegion.CaseInfo ci : swReg.getCases()) {
+            if (count++ >= MAX_SWITCH_CASES_PER_INSN) {
+                break;
+            }
+            JsonObject c = new JsonObject();
+            c.addProperty("is_default", ci.isDefaultCase());
+            JsonArray keys = new JsonArray();
+            for (Object k : ci.getKeys()) {
+                keys.add(k == SwitchRegion.DEFAULT_CASE_KEY
+                        ? "default"
+                        : summarizeSingleLine(String.valueOf(k), 120));
+            }
+            c.add("keys", keys);
+            BlockNode firstBlock = firstBlockOf(ci.getContainer(), 0);
+            if (firstBlock != null) {
+                c.addProperty("target_block", blockId(firstBlock));
+            } else {
+                c.add("target_block", JsonNull.INSTANCE);
+            }
+            out.add(c);
+        }
+        return out;
+    }
+
+    private static void collectSwitchRegions(IContainer container,
+                                             Map<BlockNode, SwitchRegion> out,
+                                             int depth) {
+        if (container == null || depth > MAX_REGION_DEPTH * 2) {
+            return;
+        }
+        if (container instanceof SwitchRegion swReg) {
+            if (swReg.getHeader() != null) {
+                out.putIfAbsent(swReg.getHeader(), swReg);
+            }
+            for (SwitchRegion.CaseInfo ci : swReg.getCases()) {
+                collectSwitchRegions(ci.getContainer(), out, depth + 1);
+            }
+        } else if (container instanceof IRegion reg) {
+            for (IContainer sub : reg.getSubBlocks()) {
+                collectSwitchRegions(sub, out, depth + 1);
+            }
+        }
+    }
+
+    private static BlockNode firstBlockOf(IContainer container, int depth) {
+        if (container == null || depth > MAX_REGION_DEPTH * 2) {
+            return null;
+        }
+        if (container instanceof BlockNode bn) {
+            return bn;
+        }
+        if (container instanceof IRegion reg) {
+            for (IContainer sub : reg.getSubBlocks()) {
+                BlockNode found = firstBlockOf(sub, depth + 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
     }
 
     private JsonObject buildRawFallbackOrUnavailableResponse(JavaClass cls,
@@ -874,13 +976,13 @@ public final class GetMethodCfgTool implements McpTool {
         List<RawBlock> allBlocks = raw.blocks();
         int totalBlocks = allBlocks.size();
         int sliceEnd = Math.min(totalBlocks, blocksOffset + maxBlocks);
-        List<RawBlock> slice = blocksOffset < totalBlocks ? allBlocks.subList(blocksOffset, sliceEnd) : List.of();
 
         JsonArray blocksArr = new JsonArray();
         boolean charsTruncated = false;
-        int actualSliceEnd = blocksOffset;
+        int actualSliceEnd = Math.min(blocksOffset, totalBlocks);
 
-        for (RawBlock rb : slice) {
+        for (int idx = blocksOffset; idx < sliceEnd; idx++) {
+            RawBlock rb = allBlocks.get(idx);
             if (blocksArr.size() > 0 && budget.exhaustedForBlocks(includeDot)) {
                 charsTruncated = true;
                 break;
@@ -930,7 +1032,7 @@ public final class GetMethodCfgTool implements McpTool {
                 bObj.addProperty("instructions_truncated", insnsTrunc);
             }
             blocksArr.add(bObj);
-            actualSliceEnd++;
+            actualSliceEnd = idx + 1;
         }
         if (budget.wasTruncated()) {
             charsTruncated = true;

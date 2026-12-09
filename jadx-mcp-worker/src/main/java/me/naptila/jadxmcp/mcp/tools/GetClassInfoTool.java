@@ -11,6 +11,7 @@ import jadx.api.plugins.input.data.annotations.EncodedValue;
 import jadx.api.plugins.input.data.annotations.IAnnotation;
 import jadx.api.plugins.input.data.attributes.IJadxAttribute;
 import jadx.api.plugins.input.data.attributes.JadxAttrType;
+import jadx.api.plugins.input.data.attributes.types.AnnotationsAttr;
 import jadx.api.plugins.input.data.attributes.types.SourceFileAttr;
 import jadx.core.dex.attributes.AType;
 import jadx.core.dex.attributes.nodes.RenameReasonAttr;
@@ -207,6 +208,11 @@ public final class GetClassInfoTool implements McpTool {
         String renameReason = renameReasonAttr != null ? renameReasonAttr.getDescription() : null;
 
         JsonObject kotlinMeta = extractKotlinMetadata(node);
+        List<String> kotlinMarkers = detectKotlinCompilerMarkers(node, sourceFile, kotlinMeta != null);
+        boolean isKotlinClass = kotlinMeta != null || !kotlinMarkers.isEmpty();
+        String sourceLanguage = isKotlinClass
+                ? "kotlin"
+                : (sourceFile != null && sourceFile.toLowerCase(Locale.ROOT).endsWith(".java") ? "java" : "unknown");
         JsonObject mergeSignals = analyzeMergeHostSignals(node, kotlinMeta);
 
         JsonObject structured = new JsonObject();
@@ -253,7 +259,17 @@ public final class GetClassInfoTool implements McpTool {
             structured.add("rename_reason", JsonNull.INSTANCE);
         }
 
-        structured.addProperty("is_kotlin_class", kotlinMeta != null);
+        structured.addProperty("source_language", sourceLanguage);
+        structured.addProperty("is_kotlin_class", isKotlinClass);
+        structured.addProperty("kotlin_metadata_present", kotlinMeta != null);
+        structured.addProperty("kotlin_metadata_stripped", kotlinMeta == null && !kotlinMarkers.isEmpty());
+        if (!kotlinMarkers.isEmpty()) {
+            JsonArray markersArr = new JsonArray();
+            for (String marker : kotlinMarkers) {
+                markersArr.add(marker);
+            }
+            structured.add("kotlin_markers", markersArr);
+        }
         if (kotlinMeta != null) {
             structured.add("kotlin_metadata", kotlinMeta);
         } else {
@@ -324,8 +340,83 @@ public final class GetClassInfoTool implements McpTool {
         return null;
     }
 
+    private static IAnnotation findClassAnnotation(ClassNode node, String descriptor) {
+        IAnnotation direct = node.getAnnotation(descriptor);
+        if (direct != null) {
+            return direct;
+        }
+        IClassData clsData = node.getClsData();
+        if (clsData != null) {
+            try {
+                List<IJadxAttribute> attrs = clsData.getAttributes();
+                if (attrs != null) {
+                    for (IJadxAttribute attr : attrs) {
+                        if (attr instanceof AnnotationsAttr annAttr) {
+                            IAnnotation found = annAttr.get(descriptor);
+                            if (found != null) {
+                                return found;
+                            }
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort raw annotation lookup after ClassNode.unload().
+            }
+        }
+        return null;
+    }
+
+    private static List<String> detectKotlinCompilerMarkers(ClassNode node,
+                                                            String sourceFile,
+                                                            boolean hasMetadataAnn) {
+        Set<String> markers = new LinkedHashSet<>();
+        if (hasMetadataAnn) {
+            markers.add("kotlin_metadata_annotation");
+        }
+        if (sourceFile != null && sourceFile.toLowerCase(Locale.ROOT).endsWith(".kt")) {
+            markers.add("kt_source_file");
+        }
+        String rawName = node.getRawName();
+        if ("Companion".equals(node.getAlias()) || rawName.endsWith("$Companion")) {
+            markers.add("companion_class");
+        } else if (rawName.endsWith("$DefaultImpls")) {
+            markers.add("interface_default_impls");
+        } else if (rawName.endsWith("$WhenMappings")) {
+            markers.add("when_mappings");
+        }
+        ArgType superType = node.getSuperClass();
+        if (superType != null && superType.isObject()) {
+            String supObj = superType.getObject();
+            if (supObj != null && (supObj.startsWith("kotlin.jvm.internal.") || supObj.startsWith("kotlin.coroutines.jvm.internal."))) {
+                markers.add("kotlin_runtime_superclass");
+            }
+        }
+        for (MethodNode mth : node.getMethods()) {
+            if (mth.getArgTypes() != null) {
+                for (ArgType arg : mth.getArgTypes()) {
+                    if (arg != null && arg.isObject()) {
+                        String obj = arg.getObject();
+                        if ("kotlin.jvm.internal.DefaultConstructorMarker".equals(obj)) {
+                            markers.add("default_constructor_marker");
+                        } else if ("kotlin.coroutines.Continuation".equals(obj)) {
+                            markers.add("suspend_continuation_param");
+                        }
+                    }
+                }
+            }
+            for (MethodNode callee : mth.getUsed()) {
+                String calleeCls = callee.getParentClass() != null ? callee.getParentClass().getRawName() : "";
+                if ("kotlin.jvm.internal.Intrinsics".equals(calleeCls)) {
+                    markers.add("kotlin_intrinsics_callee");
+                    break;
+                }
+            }
+        }
+        return List.copyOf(markers);
+    }
+
     private static JsonObject extractKotlinMetadata(ClassNode node) {
-        IAnnotation ann = node.getAnnotation(KOTLIN_METADATA_ANNOTATION);
+        IAnnotation ann = findClassAnnotation(node, KOTLIN_METADATA_ANNOTATION);
         if (ann == null) {
             return null;
         }

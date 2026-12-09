@@ -141,8 +141,8 @@ public final class ResolveResourceTool implements McpTool {
         int limit = ToolArguments.integer(arguments, "limit", 25, 1, 200);
         int maxConfigs = ToolArguments.integer(arguments, "max_configs", 20, 1, 100);
 
-        if (rawQuery == null && resIdArg == null) {
-            throw new IllegalArgumentException("either query or res_id is required");
+        if (rawQuery == null && resIdArg == null && typeFilterArg == null) {
+            throw new IllegalArgumentException("at least one of query, res_id, or type is required");
         }
 
         JadxDecompiler decompiler = session.requireDecompiler();
@@ -167,13 +167,17 @@ public final class ResolveResourceTool implements McpTool {
         NameQuery nameQuery = null;
         if (resIdArg != null) {
             numericQuery = interpretNumericId(resIdArg, String.valueOf(resIdArg), "direct", index, liveRFields);
-        } else {
+        } else if (rawQuery != null) {
             ParsedNumeric parsed = tryParseNumericExpression(rawQuery);
             if (parsed != null) {
                 numericQuery = interpretNumericId(parsed.value(), rawQuery.trim(), parsed.exprKind(), index, liveRFields);
             } else {
                 nameQuery = parseNameQuery(rawQuery);
             }
+        } else {
+            // Browse all resources matching typeFilterArg (and optional configFilterArg).
+            nameQuery = new NameQuery(false, normalizedTypeFilter, "");
+            exact = false;
         }
 
         List<MatchedResource> matched = new ArrayList<>();
