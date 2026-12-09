@@ -22,8 +22,10 @@ import jadx.core.dex.visitors.IDexTreeVisitor;
 import jadx.gui.settings.data.ProjectData;
 import me.naptila.jadxmcp.mcp.internal.AtomicFileInstaller;
 import me.naptila.jadxmcp.mcp.internal.BoundedLruCodeCache;
+import me.naptila.jadxmcp.mcp.internal.DexChecksumValidator;
 import me.naptila.jadxmcp.mcp.internal.HeadlessJadxFilesGetter;
 import me.naptila.jadxmcp.mcp.internal.JadxProjectIo;
+import me.naptila.jadxmcp.mcp.internal.WorkspaceBaseline;
 import me.naptila.jadxmcp.mcp.util.Hashing;
 
 import java.io.File;
@@ -36,6 +38,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,6 +48,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -60,6 +64,8 @@ public final class JadxSessionContext implements AutoCloseable {
     private final Map<String, PoisonClassRecord> poisonClasses = new ConcurrentHashMap<>();
     private final Map<String, List<IDexTreeVisitor>> cachedMethodCfgPasses = new ConcurrentHashMap<>();
     private final Object resourceIndexLock = new Object();
+    private final Object provenanceCacheLock = new Object();
+    private final Map<Object, Integer> dexReaderContainerCache = new IdentityHashMap<>();
 
     private volatile Path sessionInputPath;
     private volatile Path sessionDataDir;
@@ -73,6 +79,7 @@ public final class JadxSessionContext implements AutoCloseable {
     private volatile JadxDecompiler decompiler;
     private volatile Object cachedResourceIndex;
     private volatile ConstStorageSnapshot constStorageSnapshot;
+    private volatile WorkspaceBaseline workspaceBaseline;
     private volatile String mergedStagedRecipesJson;
 
     public void load(Path inputPath, Path dataDir, OpenOptions options) throws IOException {
@@ -129,6 +136,9 @@ public final class JadxSessionContext implements AutoCloseable {
 
         for (Path binaryPath : targetFiles) {
             validateNotUnrepairedDexDump(binaryPath);
+            if (options.verifyDexChecksum()) {
+                DexChecksumValidator.validateStrict(binaryPath);
+            }
         }
 
         if (initialCodeData.getRenames() == null) {
@@ -181,9 +191,21 @@ public final class JadxSessionContext implements AutoCloseable {
         }
         args.setPluginOptions(pluginOptions);
 
+        List<ICodeRename> savedInitialRenames = new ArrayList<>(initialCodeData.getRenames());
+        if (!savedInitialRenames.isEmpty()) {
+            initialCodeData.setRenames(new ArrayList<>());
+        }
+
         JadxDecompiler instance = new JadxDecompiler(args);
+        WorkspaceBaseline baseline;
         try {
             instance.load();
+            baseline = WorkspaceBaseline.capture(instance.getRoot());
+            if (!savedInitialRenames.isEmpty()) {
+                initialCodeData.setRenames(savedInitialRenames);
+                args.setCodeData(initialCodeData);
+                instance.reloadCodeData();
+            }
         } catch (RuntimeException ex) {
             try {
                 instance.close();
@@ -209,9 +231,13 @@ public final class JadxSessionContext implements AutoCloseable {
         this.jadxArgs = args;
         this.decompiler = instance;
         this.constStorageSnapshot = snapshot;
+        this.workspaceBaseline = baseline;
         this.mergedStagedRecipesJson = combinedRecipes;
         this.poisonClasses.clear();
         this.cachedMethodCfgPasses.clear();
+        synchronized (provenanceCacheLock) {
+            this.dexReaderContainerCache.clear();
+        }
         this.cachedResourceIndex = null;
         this.dirty.set(isProject && augmentedProject);
         this.open.set(true);
@@ -313,6 +339,34 @@ public final class JadxSessionContext implements AutoCloseable {
         return cachedMethodCfgPasses.computeIfAbsent(modeKey, ignored -> List.copyOf(factory.get()));
     }
 
+    public int resolveCachedContainerIndex(Object dexReader, IntSupplier resolver) {
+        if (dexReader == null) {
+            return -1;
+        }
+        synchronized (provenanceCacheLock) {
+            Integer existing = dexReaderContainerCache.get(dexReader);
+            if (existing != null) {
+                return existing;
+            }
+        }
+        int computed = resolver.getAsInt();
+        synchronized (provenanceCacheLock) {
+            Integer existing = dexReaderContainerCache.get(dexReader);
+            if (existing != null) {
+                return existing;
+            }
+            dexReaderContainerCache.put(dexReader, computed);
+            return computed;
+        }
+    }
+
+    public void restorePreDecompileStateForCluster(ClassNode topClass) {
+        WorkspaceBaseline baseline = workspaceBaseline;
+        if (baseline != null && topClass != null) {
+            baseline.prepareTopClassForRedecompile(topClass);
+        }
+    }
+
     public Map<Integer, String> androidResourceNames() {
         ConstStorageSnapshot snap = constStorageSnapshot;
         if (snap != null) {
@@ -392,7 +446,7 @@ public final class JadxSessionContext implements AutoCloseable {
         if (preReloadResetAction != null) {
             preReloadResetAction.run();
         }
-        reloadCodeDataAndEvict(affectedClasses);
+        reloadCodeDataAndEvict(affectedClasses, true);
         dirty.set(true);
         return changes;
     }
@@ -448,7 +502,7 @@ public final class JadxSessionContext implements AutoCloseable {
         }
         if (applied > 0 || removed > 0) {
             codeData.setRenames(new ArrayList<>(merged.values()));
-            reloadCodeDataAndEvict(null);
+            reloadCodeDataAndEvict(null, true);
             dirty.set(true);
         }
         return applied;
@@ -476,20 +530,25 @@ public final class JadxSessionContext implements AutoCloseable {
                 return false;
             }
             codeData.setComments(updated);
-            reloadCodeDataAndEvict(affectedTopClass != null ? List.of(affectedTopClass) : null);
+            reloadCodeDataAndEvict(affectedTopClass != null ? List.of(affectedTopClass) : null, false);
             dirty.set(true);
             return true;
         }
 
         updated.add(comment);
         codeData.setComments(updated);
-        reloadCodeDataAndEvict(affectedTopClass != null ? List.of(affectedTopClass) : null);
+        reloadCodeDataAndEvict(affectedTopClass != null ? List.of(affectedTopClass) : null, false);
         dirty.set(true);
         return true;
     }
 
     public void reloadCodeDataAndEvict(Collection<JavaClass> directClasses) {
+        reloadCodeDataAndEvict(directClasses, true);
+    }
+
+    public void reloadCodeDataAndEvict(Collection<JavaClass> directClasses, boolean resetRenameBaseline) {
         JadxDecompiler current = requireDecompiler();
+        WorkspaceBaseline baseline = workspaceBaseline;
 
         Set<JavaClass> topTargets = null;
         Set<String> preReloadNames = new LinkedHashSet<>();
@@ -514,6 +573,9 @@ public final class JadxSessionContext implements AutoCloseable {
             }
         }
 
+        if (resetRenameBaseline && baseline != null) {
+            baseline.resetAliasesBeforeRenameReload(current.getRoot());
+        }
         jadxArgs.setCodeData(codeData);
         current.reloadCodeData();
 
@@ -522,7 +584,7 @@ public final class JadxSessionContext implements AutoCloseable {
                 codeCache.clear();
             }
             for (JavaClass topClass : current.getClasses()) {
-                evictTopClassCacheOnly(topClass);
+                evictTopClassCacheOnly(topClass, baseline);
             }
             return;
         }
@@ -533,23 +595,27 @@ public final class JadxSessionContext implements AutoCloseable {
             }
         }
         for (JavaClass topClass : topTargets) {
-            evictTopClassCacheOnly(topClass);
+            evictTopClassCacheOnly(topClass, baseline);
         }
     }
 
     /**
      * Evicts cached {@code ICodeInfo} without calling {@code JavaClass.unload()} / {@code ClassNode.deepUnload()},
-     * preserving {@link AType#METHOD_OVERRIDE}, {@link AType#RENAME_REASON}, and {@code MethodNode} identities.
+     * preserving {@link AType#METHOD_OVERRIDE} while restoring pre-decompile flags and {@link AType#RENAME_REASON}.
      */
-    private void evictTopClassCacheOnly(JavaClass topClass) {
+    private void evictTopClassCacheOnly(JavaClass topClass, WorkspaceBaseline baseline) {
         if (topClass == null) {
             return;
         }
         try {
-            topClass.getClassNode().unloadFromCache();
+            ClassNode topNode = topClass.getClassNode();
+            topNode.unloadFromCache();
             if (codeCache != null) {
                 codeCache.remove(topClass.getFullName());
                 codeCache.remove(topClass.getRawName());
+            }
+            if (baseline != null) {
+                baseline.prepareTopClassForRedecompile(topNode);
             }
         } catch (RuntimeException ignored) {
             // Best-effort cache eviction.
@@ -615,8 +681,12 @@ public final class JadxSessionContext implements AutoCloseable {
         open.set(false);
         cachedResourceIndex = null;
         constStorageSnapshot = null;
+        workspaceBaseline = null;
         mergedStagedRecipesJson = null;
         cachedMethodCfgPasses.clear();
+        synchronized (provenanceCacheLock) {
+            dexReaderContainerCache.clear();
+        }
         JadxDecompiler current = decompiler;
         decompiler = null;
         if (current != null) {

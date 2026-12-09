@@ -120,7 +120,7 @@ uv tool install --force .
 
 | 工具 | 用途 | 关键行为 |
 | --- | --- | --- |
-| `jadx_open` | 打开 APK/DEX/JAR/AAB/XAPK/APKS/AAR/Smali/`.class`/`.jadx` | 支持 `additional_inputs` 多文件合并、`nested_archive_paths` 内嵌归档安全提取、`.jadx` 项目增量挂载、`verify_dex_checksum`（默认 `false` 容忍修复后 DEX 校验和并拦截 `unrepaired_dex_dump`）及管线默认开关（`replace_consts`/`inline_methods`/`inline_anonymous`） |
+| `jadx_open` | 打开 APK/DEX/JAR/AAB/XAPK/APKS/AAR/Smali/`.class`/`.jadx` | 支持 `additional_inputs` 多文件合并、`nested_archive_paths` 内嵌归档安全提取、`.jadx` 项目增量挂载、`verify_dex_checksum`（默认 `false` 容忍修复后 DEX 校验和；拦截 `unrepaired_dex_dump` 并在 `true` 时快速返回 `dex_checksum_mismatch`）及管线默认开关（`replace_consts`/`inline_methods`/`inline_anonymous`） |
 | `jadx_list` | 查看活动/启动中会话与异常退出诊断 | 报告容量、`loaded_inputs`、`dirty` 状态、实时内存快照、`terminated_sessions` 崩溃退出码/恢复检查点路径（支持 `clear_terminated=true` 清理）与 `jadx_version` |
 | `set_idle_ttl` | 修改单会话空闲超时 | `0` 禁用自动清理；更新后重置挂起的保存重试计时 |
 | `jadx_save` | 原子保存 `.jadx` 项目文件 | 持久化重命名、注释、合并输入列表与缓存配方至 `output_path` 或托管 `autosave_path`（绝不修改原始输入），与 `jadx-gui` 原生兼容 |
@@ -133,11 +133,11 @@ uv tool install --force .
 | `workspace_info` | 汇总工作区概况 | 输入文件列表、JADX 版本、管线与反混淆参数、包/类/资源统计、单调 JVM 堆/RSS 峰值监控、累计错误警告数及 `error_nodes_sample` / `poison_classes` |
 | `list_packages` | 列出包层级 | 同时返回别名包名与原始包名、直属类数量、`is_default` 标记，支持 `filter`/`regex`、`next_offset` 与 `truncated` |
 | `list_classes` | 列出类清单 | 零反编译遍历 `ClassNode`，返回 `full_name`/`raw_name`、访问标志与成员计数，支持 `package_filter`、`include_inner` |
-| `get_class_info` | 查看单类结构签名与溯源 | 零反编译读取父类、接口、`source_file`/`input_file`/`rename_reason` 溯源、`kotlin_metadata`（`@kotlin.Metadata` / `KmClass` 摘要）、R8 横向类合并信号 `merge_host_signals`、`static final` `constant_value` 常量值、字段与方法 `short_id` |
+| `get_class_info` | 查看单类结构签名与溯源 | 零反编译读取父类、接口、`source_file`/`input_file`/`input_container`/`input_location`/`input_index`/`rename_reason` 多容器溯源、`kotlin_metadata`（`@kotlin.Metadata` / `KmClass` 摘要）、R8 横向类合并信号 `merge_host_signals`、`static final` `constant_value` 常量值、字段与方法 `short_id` |
 | `decompile_class` | 反编译单个类 | 支持缓存隔离的单次 `mode`/`replace_consts`/`inline_methods`/`inline_anonymous` 覆盖、单类 OOM 隔离降级、内部类行范围、分页、结构化诊断与 `if_sha256` |
 | `decompile_method` | 反编译单个方法 | 严格锚定声明节点，支持缓存隔离的单次 `mode`/`replace_consts`/`inline_methods`/`inline_anonymous` 覆盖、`body_status`、`attached_comments`、分页与重载候选提示 |
-| `get_method_cfg` | 提取单方法控制流图 | 支持 `cfg`/`region`/`raw` 模式基本块、字节码偏移区间、前驱/后继、显式 `switch` 键值->目标块表、异常边、区域树与紧凑 Graphviz `dot`，内置毒丸类原始 JVM 字节码 CFG 回退 |
-| `get_class_smali` | 获取 Dalvik Smali 或 JVM 字节码 | 自动标注 `assembly_dialect`（`dalvik_smali` / `jvm_bytecode`），支持完整 `.end method` 单方法切片、`insn_offsets` 指令偏移元数据、分页与 `if_sha256` |
+| `get_method_cfg` | 提取单方法控制流图 | 支持 `cfg`/`region`/`raw` 模式基本块、字节码偏移区间、前驱/后继、显式 `switch` 键值->目标块表、异常边、区域树与紧凑 Graphviz `dot`（默认 `include_dot=true`，与指令摘要共享联合 `max_chars` 预算），内置毒丸类原始 JVM 字节码 CFG 回退 |
+| `get_class_smali` | 获取 Dalvik Smali 或 JVM 字节码 | 自动标注 `assembly_dialect`（`dalvik_smali` / `jvm_bytecode`），支持完整 `.end method` 单方法切片、`insn_offsets` 指令偏移分页游标（`insn_offsets_offset`/`max_insn_offsets`，默认 `512`）与 `if_sha256` |
 | `export_sources` | 批量导出源码/资源/Gradle 工程 | 支持导出到空目录或原子打包 `.zip`，保留当前会话重命名与注释，报告 `total_bytes` 并自动跳过已知字节码解码毒丸类 |
 
 ### 资源解码、容器检查、搜索与交叉引用（9 个）
@@ -158,7 +158,7 @@ uv tool install --force .
 
 | 工具 | 用途 | 关键行为 |
 | --- | --- | --- |
-| `rename_symbol` | 重命名包、类、方法或字段 | 方法默认原子联动 `rename_overrides=true` 重写链；`reset=true` 批量还原整个重写族原名；无损刷新反编译缓存并自动写入恢复检查点 |
+| `rename_symbol` | 重命名包、类、方法或字段 | 方法默认原子联动 `rename_overrides=true` 重写链；`reset=true` 确定性还原基线原名或自动反混淆别名且不影响无关类摘要；无损刷新反编译缓存并自动写入恢复检查点 |
 | `comment_node` | 添加/更新/删除代码注释 | 支持类、方法、字段或经字节码边界校验的 `insn_offset` 指令偏移；支持 `line`/`block`/`javadoc` 样式并内嵌渲染于源码 |
 | `apply_mappings` | 批量导入映射文件或文本 | 原生支持 12 种格式，结合类名与成员名智能判断正向/反向 ProGuard 方向，默认 `propagate_overrides=true` 同步重写族并校验生效结果 |
 | `export_mappings` | 导出当前会话重命名映射 | 默认 `scope='user'` 仅导出用户/导入重命名（`scope='all'` 含自动反混淆别名）；指定 `output_path` 写盘时默认 `include_content=false` 抑制超大内联载荷 |

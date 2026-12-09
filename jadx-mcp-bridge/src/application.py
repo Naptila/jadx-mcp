@@ -30,9 +30,11 @@ from sessions import (
 from staging import (
     MAX_ADDITIONAL_INPUTS,
     MAX_NESTED_ARCHIVE_PATHS,
+    DexChecksumMismatchError,
     NestedArchiveError,
     UnrepairedDexDumpError,
     prepare_workspace_inputs,
+    verify_workspace_dex_checksums,
 )
 from tools import LIFECYCLE_TOOLS, LifecycleToolService
 from watchdog import IdleWatchdog
@@ -419,6 +421,17 @@ class BridgeToolService:
                 else False
             )
         )
+        if effective_verify_dex:
+            try:
+                verify_workspace_dex_checksums(prepared)
+            except DexChecksumMismatchError as error:
+                return _error_result(
+                    str(error),
+                    "dex_checksum_mismatch",
+                    error.to_structured_extra(),
+                )
+            except OSError as error:
+                return _error_result(str(error), "open_failed")
         recipes_json = (
             json.dumps(prepared.staged_recipes, ensure_ascii=False, separators=(",", ":"))
             if prepared.staged_recipes
@@ -490,7 +503,12 @@ class BridgeToolService:
             ValueError,
             WorkerLaunchError,
         ) as error:
-            return _error_result(str(error), "open_failed")
+            err_msg = str(error)
+            if "dex_checksum_mismatch:" in err_msg:
+                return _error_result(err_msg, "dex_checksum_mismatch")
+            if "unrepaired_dex_dump:" in err_msg:
+                return _error_result(err_msg, "unrepaired_dex_dump")
+            return _error_result(err_msg, "open_failed")
 
         duplicate_sids = sorted(
             item.sid

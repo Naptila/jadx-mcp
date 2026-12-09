@@ -7,7 +7,9 @@ import json
 import os
 import re
 import secrets
+import struct
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -88,6 +90,42 @@ class NestedArchiveError(ValueError):
         super().__init__(message)
 
 
+class DexChecksumMismatchError(ValueError):
+    """Raised when verify_dex_checksum=true detects an invalid DEX Adler32 checksum or truncated DEX body."""
+
+    def __init__(
+        self,
+        offending_path: str,
+        message: str,
+        *,
+        expected_checksum_hex: str | None = None,
+        calculated_checksum_hex: str | None = None,
+        zip_entry: str | None = None,
+        origin: dict[str, str] | None = None,
+    ) -> None:
+        self.offending_path = offending_path
+        self.expected_checksum_hex = expected_checksum_hex
+        self.calculated_checksum_hex = calculated_checksum_hex
+        self.zip_entry = zip_entry
+        self.origin = dict(origin) if origin else None
+        super().__init__(message)
+
+    def to_structured_extra(self) -> dict[str, Any]:
+        extra: dict[str, Any] = {
+            "offending_path": self.offending_path,
+            "verify_dex_checksum": True,
+        }
+        if self.zip_entry is not None:
+            extra["zip_entry"] = self.zip_entry
+        if self.expected_checksum_hex is not None:
+            extra["expected_checksum_hex"] = self.expected_checksum_hex
+        if self.calculated_checksum_hex is not None:
+            extra["calculated_checksum_hex"] = self.calculated_checksum_hex
+        if self.origin is not None:
+            extra["staged_origin"] = self.origin
+        return extra
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedWorkspaceInputs:
     """Validated primary + extra inputs and staging recipes ready for Worker launch."""
@@ -95,6 +133,7 @@ class PreparedWorkspaceInputs:
     primary_input: Path
     extra_inputs: tuple[Path, ...]
     all_reserved_inputs: tuple[Path, ...]
+    binary_inputs: tuple[Path, ...]
     canonical_additional_inputs: tuple[str, ...]
     normalized_nested_paths: tuple[str, ...]
     staged_recipes: dict[str, dict[str, str]]
@@ -554,6 +593,7 @@ def prepare_workspace_inputs(
     is_project = canonical_primary.suffix.lower() == ".jadx"
     recipes: dict[str, dict[str, str]] = {}
     reserved_set: list[Path] = [canonical_primary]
+    binary_inputs: list[Path] = []
     container_archives: list[Path] = []
     inherited_verify: bool | None = None
 
@@ -566,10 +606,13 @@ def prepare_workspace_inputs(
         for member in project_files:
             if member not in reserved_set:
                 reserved_set.append(member)
+            if member not in binary_inputs:
+                binary_inputs.append(member)
             if zipfile.is_zipfile(member) and member not in container_archives:
                 container_archives.append(member)
     else:
         check_file_for_unrepaired_dex_dump(canonical_primary)
+        binary_inputs.append(canonical_primary)
         if zipfile.is_zipfile(canonical_primary):
             container_archives.append(canonical_primary)
 
@@ -612,6 +655,8 @@ def prepare_workspace_inputs(
             )
             if effective_extra not in reserved_set:
                 reserved_set.append(effective_extra)
+            if effective_extra not in binary_inputs:
+                binary_inputs.append(effective_extra)
             if effective_extra != canonical_primary and effective_extra not in extra_for_worker:
                 extra_for_worker.append(effective_extra)
 
@@ -636,6 +681,8 @@ def prepare_workspace_inputs(
             )
             if staged_nested not in reserved_set:
                 reserved_set.append(staged_nested)
+            if staged_nested not in binary_inputs:
+                binary_inputs.append(staged_nested)
             if staged_nested not in extra_for_worker:
                 extra_for_worker.append(staged_nested)
 
@@ -643,8 +690,249 @@ def prepare_workspace_inputs(
         primary_input=canonical_primary,
         extra_inputs=tuple(extra_for_worker),
         all_reserved_inputs=tuple(reserved_set),
+        binary_inputs=tuple(binary_inputs),
         canonical_additional_inputs=tuple(canonical_additional_strs),
         normalized_nested_paths=tuple(normalized_nested),
         staged_recipes=recipes,
         inherited_verify_dex_checksum=inherited_verify,
     )
+
+
+_SMALL_ZIP_ENTRY_PROBE_CAP = 256
+
+
+def _describe_logical_path(path: Path, recipes: dict[str, dict[str, str]]) -> tuple[str, dict[str, str] | None]:
+    recipe = recipes.get(str(path))
+    if not recipe:
+        return str(path), None
+    kind = recipe.get("kind")
+    if kind == "nested_archive" and recipe.get("container") and recipe.get("entry"):
+        return f"{recipe['container']}!/{recipe['entry']}", recipe
+    if kind == "normalized_copy" and recipe.get("source"):
+        return recipe["source"], recipe
+    return str(path), recipe
+
+
+def _verify_standalone_dex_file(
+    dex_path: Path,
+    prefix: bytes,
+    display_path: str,
+    origin: dict[str, str] | None,
+) -> None:
+    actual_size = dex_path.stat().st_size
+    if actual_size < 36 or len(prefix) < 36:
+        raise DexChecksumMismatchError(
+            display_path,
+            f"DEX file '{display_path}' is truncated ({actual_size} bytes < 36-byte DEX header).",
+            origin=origin,
+        )
+
+    (header_size,) = struct.unpack_from("<I", prefix, 36) if len(prefix) >= 40 else (0,)
+    sub_offsets: list[int] = []
+    with dex_path.open("rb") as fh:
+        if len(prefix) >= 120 and header_size >= 120:
+            (first_len,) = struct.unpack_from("<I", prefix, 32)
+            (container_size,) = struct.unpack_from("<I", prefix, 112)
+            limit = min(container_size, actual_size)
+            start = 0
+            end = first_len
+            while True:
+                sub_offsets.append(start)
+                start = end
+                if start >= limit:
+                    break
+                if start + 36 > actual_size:
+                    raise DexChecksumMismatchError(
+                        display_path,
+                        f"DEX v41 container '{display_path}' has a truncated sub-DEX header at offset 0x{start:x}.",
+                        origin=origin,
+                    )
+                fh.seek(start)
+                sub_hdr = fh.read(36)
+                (next_len,) = struct.unpack_from("<I", sub_hdr, 32)
+                if next_len < 36:
+                    raise DexChecksumMismatchError(
+                        display_path,
+                        f"DEX v41 container '{display_path}' has invalid sub-DEX file_size={next_len} at offset 0x{start:x}.",
+                        origin=origin,
+                    )
+                end = start + next_len
+        else:
+            sub_offsets.append(0)
+
+        for offset in sub_offsets:
+            if offset + 36 > actual_size:
+                raise DexChecksumMismatchError(
+                    display_path,
+                    f"DEX header at offset 0x{offset:x} in '{display_path}' is truncated.",
+                    origin=origin,
+                )
+            fh.seek(offset)
+            hdr = fh.read(36)
+            (expected_checksum,) = struct.unpack_from("<I", hdr, 8)
+            (declared_len,) = struct.unpack_from("<I", hdr, 32)
+            if declared_len < 36 or offset + declared_len > actual_size:
+                raise DexChecksumMismatchError(
+                    display_path,
+                    f"DEX file '{display_path}' declared file_size={declared_len} exceeds actual size={actual_size - offset}.",
+                    origin=origin,
+                )
+            fh.seek(offset + 12)
+            remaining = declared_len - 12
+            adler = 1
+            while remaining > 0:
+                chunk = fh.read(min(_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise DexChecksumMismatchError(
+                        display_path,
+                        f"Unexpected EOF while verifying DEX Adler32 checksum in '{display_path}'.",
+                        origin=origin,
+                    )
+                adler = zlib.adler32(chunk, adler)
+                remaining -= len(chunk)
+            calculated = adler & 0xFFFFFFFF
+            if calculated != expected_checksum:
+                exp_hex = f"0x{expected_checksum:08x}"
+                calc_hex = f"0x{calculated:08x}"
+                raise DexChecksumMismatchError(
+                    display_path,
+                    f"DEX Adler32 checksum mismatch in '{display_path}': header expected {exp_hex}, "
+                    f"calculated {calc_hex} (pass verify_dex_checksum=false to load repaired DEX files with stale Adler32 headers).",
+                    expected_checksum_hex=exp_hex,
+                    calculated_checksum_hex=calc_hex,
+                    origin=origin,
+                )
+
+
+def _verify_zip_dex_entries(
+    archive_path: Path,
+    display_path: str,
+    origin: dict[str, str] | None,
+) -> None:
+    try:
+        zf = zipfile.ZipFile(archive_path)
+    except zipfile.BadZipFile:
+        return
+
+    with zf:
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        probe_all = len(infos) <= _SMALL_ZIP_ENTRY_PROBE_CAP
+        for info in infos:
+            entry_name = info.filename
+            is_named_dex = entry_name.lower().endswith(".dex")
+            if not is_named_dex and not probe_all:
+                continue
+            with zf.open(info, "r") as stream:
+                hdr = stream.read(120)
+                if not hdr.startswith(b"dex\n"):
+                    continue
+                entry_label = f"{display_path}!/{entry_name}"
+                if len(hdr) < 36:
+                    raise DexChecksumMismatchError(
+                        display_path,
+                        f"Truncated DEX entry '{entry_label}' ({len(hdr)} bytes < 36-byte DEX header).",
+                        zip_entry=entry_name,
+                        origin=origin,
+                    )
+                (header_size,) = struct.unpack_from("<I", hdr, 36) if len(hdr) >= 40 else (0,)
+                if len(hdr) >= 120 and header_size >= 120:
+                    data = hdr + stream.read()
+                    (first_len,) = struct.unpack_from("<I", data, 32)
+                    (container_size,) = struct.unpack_from("<I", data, 112)
+                    limit = min(container_size, len(data))
+                    start = 0
+                    end = first_len
+                    while True:
+                        if start + 36 > len(data):
+                            raise DexChecksumMismatchError(
+                                display_path,
+                                f"Truncated DEX v41 sub-DEX header in '{entry_label}' at offset 0x{start:x}.",
+                                zip_entry=entry_name,
+                                origin=origin,
+                            )
+                        (expected_checksum,) = struct.unpack_from("<I", data, start + 8)
+                        (sub_len,) = struct.unpack_from("<I", data, start + 32)
+                        if sub_len < 36 or start + sub_len > len(data):
+                            raise DexChecksumMismatchError(
+                                display_path,
+                                f"Truncated DEX v41 sub-DEX body in '{entry_label}' at offset 0x{start:x}.",
+                                zip_entry=entry_name,
+                                origin=origin,
+                            )
+                        calculated = zlib.adler32(memoryview(data)[start + 12 : start + sub_len]) & 0xFFFFFFFF
+                        if calculated != expected_checksum:
+                            exp_hex = f"0x{expected_checksum:08x}"
+                            calc_hex = f"0x{calculated:08x}"
+                            raise DexChecksumMismatchError(
+                                display_path,
+                                f"DEX Adler32 checksum mismatch in '{entry_label}': header expected {exp_hex}, "
+                                f"calculated {calc_hex} (pass verify_dex_checksum=false to load repaired DEX files with stale Adler32 headers).",
+                                expected_checksum_hex=exp_hex,
+                                calculated_checksum_hex=calc_hex,
+                                zip_entry=entry_name,
+                                origin=origin,
+                            )
+                        start = end
+                        if start >= limit:
+                            break
+                        if start + 36 > len(data):
+                            raise DexChecksumMismatchError(
+                                display_path,
+                                f"Truncated DEX v41 sub-DEX header in '{entry_label}' at offset 0x{start:x}.",
+                                zip_entry=entry_name,
+                                origin=origin,
+                            )
+                        (next_len,) = struct.unpack_from("<I", data, start + 32)
+                        end = start + next_len
+                    continue
+
+                (expected_checksum,) = struct.unpack_from("<I", hdr, 8)
+                (declared_len,) = struct.unpack_from("<I", hdr, 32)
+                if declared_len < 36:
+                    raise DexChecksumMismatchError(
+                        display_path,
+                        f"Invalid DEX file_size={declared_len} in '{entry_label}'.",
+                        zip_entry=entry_name,
+                        origin=origin,
+                    )
+                initial_payload = hdr[12 : min(len(hdr), declared_len)]
+                adler = zlib.adler32(initial_payload, 1)
+                remaining = (declared_len - 12) - len(initial_payload)
+                while remaining > 0:
+                    chunk = stream.read(min(_STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise DexChecksumMismatchError(
+                            display_path,
+                            f"Truncated DEX entry '{entry_label}' (declared file_size={declared_len}).",
+                            zip_entry=entry_name,
+                            origin=origin,
+                        )
+                    adler = zlib.adler32(chunk, adler)
+                    remaining -= len(chunk)
+                calculated = adler & 0xFFFFFFFF
+                if calculated != expected_checksum:
+                    exp_hex = f"0x{expected_checksum:08x}"
+                    calc_hex = f"0x{calculated:08x}"
+                    raise DexChecksumMismatchError(
+                        display_path,
+                        f"DEX Adler32 checksum mismatch in '{entry_label}': header expected {exp_hex}, "
+                        f"calculated {calc_hex} (pass verify_dex_checksum=false to load repaired DEX files with stale Adler32 headers).",
+                        expected_checksum_hex=exp_hex,
+                        calculated_checksum_hex=calc_hex,
+                        zip_entry=entry_name,
+                        origin=origin,
+                    )
+
+
+def verify_workspace_dex_checksums(prepared: PreparedWorkspaceInputs) -> None:
+    """Strictly verify DEX Adler32 checksums across all binary inputs before spawning a Worker."""
+    for binary_path in prepared.binary_inputs:
+        if not binary_path.is_file():
+            continue
+        display_path, origin = _describe_logical_path(binary_path, prepared.staged_recipes)
+        with binary_path.open("rb") as fh:
+            prefix = fh.read(120)
+        if prefix.startswith(b"dex\n"):
+            _verify_standalone_dex_file(binary_path, prefix, display_path, origin)
+        elif prefix.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")) or zipfile.is_zipfile(binary_path):
+            _verify_zip_dex_entries(binary_path, display_path, origin)

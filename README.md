@@ -120,7 +120,7 @@ Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `s
 
 | Tool | Purpose |
 | --- | --- |
-| `jadx_open` | Open an APK/DEX/JAR/AAB/XAPK/APKS/AAR/Smali/`.class`/`.jadx` in an isolated Worker; supports `additional_inputs`, `nested_archive_paths`, incremental `.jadx` augmentation, `verify_dex_checksum` (default `false` for repaired DEX files; fast-fails `unrepaired_dex_dump`), and workspace pipeline toggles (`replace_consts`, `inline_methods`, `inline_anonymous`) |
+| `jadx_open` | Open an APK/DEX/JAR/AAB/XAPK/APKS/AAR/Smali/`.class`/`.jadx` in an isolated Worker; supports `additional_inputs`, `nested_archive_paths`, incremental `.jadx` augmentation, `verify_dex_checksum` (default `false` for repaired DEX files; fast-fails `unrepaired_dex_dump` and strict `dex_checksum_mismatch`), and workspace pipeline toggles (`replace_consts`, `inline_methods`, `inline_anonymous`) |
 | `jadx_list` | List active/starting sessions (`loaded_inputs`, `additional_inputs`, `nested_archive_paths`, `verify_dex_checksum`), retained `terminated_sessions` crash diagnostics (`clear_terminated=true` purges tombstones), slot capacity, `dirty` flags, and JADX version |
 | `set_idle_ttl` | Update per-session idle expiration timeout (`0` disables) |
 | `jadx_save` | Atomically save renames, comments, merged inputs, and staging metadata to a `jadx-gui`-compatible `.jadx` project |
@@ -133,11 +133,11 @@ Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `s
 | `workspace_info` | Summarize loaded files, JADX & pipeline settings, class/package/resource counts, monotonic JVM heap/RSS telemetry, cumulative error/warning totals, and `error_nodes_sample` / `poison_classes` |
 | `list_packages` | List packages (alias and raw names) with direct class counts, `is_default`, `filter`/`regex`, and pagination |
 | `list_classes` | List top-level or inner classes with zero-decompilation member counts, `package_filter`, and pagination |
-| `get_class_info` | Inspect class hierarchy, `class_kind`, `source_file`/`input_file`/`rename_reason` provenance, `kotlin_metadata` (`@kotlin.Metadata` / `KmClass` summary), R8 horizontal `merge_host_signals`, `static final` `constant_value` literals, fields, and method `short_id`s with `members_offset`/`members_limit` pagination |
+| `get_class_info` | Inspect class hierarchy, `class_kind`, `source_file`/`input_file`/`input_container`/`input_location`/`input_index`/`rename_reason` provenance, `kotlin_metadata` (`@kotlin.Metadata` / `KmClass` summary), R8 horizontal `merge_host_signals`, `static final` `constant_value` literals, fields, and method `short_id`s with `members_offset`/`members_limit` pagination |
 | `decompile_class` | Decompile a class to Java source with cache-isolated per-call overrides (`mode`, `replace_consts`, `inline_methods`, `inline_anonymous`), per-class OOM containment, `inner_start_line`/`inner_end_line`, pagination, structured JADX diagnostics, and `if_sha256` |
 | `decompile_method` | Slice decompiled Java source for one method with cache-isolated per-call overrides (`mode`, `replace_consts`, `inline_methods`, `inline_anonymous`), `body_status` (`recovered_body`, `declaration_only`, `partial_or_stub`, `source_unavailable`), `attached_comments`, pagination, and overload disambiguation |
-| `get_method_cfg` | Extract a method's control-flow graph (`cfg`, `region`, or `raw` basic blocks, bytecode offset ranges, predecessors/successors, explicit `switch` key->block tables, exception-handler edges, region tree, and optional Graphviz `dot`) with poison-class raw JVM bytecode CFG fallback |
-| `get_class_smali` | Disassemble Dalvik Smali (`dalvik_smali`) or JVM bytecode (`jvm_bytecode`) for a full class or single method (including `insn_offsets` metadata and pagination) |
+| `get_method_cfg` | Extract a method's control-flow graph (`cfg`, `region`, or `raw` basic blocks, bytecode offset ranges, predecessors/successors, explicit `switch` key->block tables, exception-handler edges, region tree, and Graphviz `dot` with `include_dot=true` default under a combined `max_chars` budget) with poison-class raw JVM bytecode CFG fallback |
+| `get_class_smali` | Disassemble Dalvik Smali (`dalvik_smali`) or JVM bytecode (`jvm_bytecode`) for a full class or single method (including `insn_offsets` metadata with `insn_offsets_offset`/`max_insn_offsets` cursor pagination, default `512`) |
 | `export_sources` | Batch-export Java sources, decoded resources, or a Gradle project to a directory or `.zip` with `total_bytes` reporting |
 
 ### Resources, Archive Inspection, Search & Xrefs (9 tools)
@@ -158,7 +158,7 @@ Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `s
 
 | Tool | Purpose |
 | --- | --- |
-| `rename_symbol` | Rename a package, class, method (with atomic override family propagation), or field in memory (`reset=true` atomically restores original names) |
+| `rename_symbol` | Rename a package, class, method (with atomic override family propagation), or field in memory (`reset=true` deterministically restores baseline original or auto-deobfuscated names without drifting unrelated classes) |
 | `comment_node` | Attach, update, or remove inline Java comments on classes, methods, fields, or validated bytecode `insn_offset` locations |
 | `apply_mappings` | Import mappings (ProGuard, Tiny v1/v2, Enigma, SRG/XSRG, TSRG v1/v2, JAM, CSRG, Recaf Simple, JOBF) with member-aware auto-direction, `propagate_overrides`, post-apply verification, and `dry_run` |
 | `export_mappings` | Export renames (`scope='user'` default or `'all'`) in any of 12 standard mapping formats inline (`max_chars` bounded) or atomically to `output_path` (`include_content=false` by default when saving to disk) |

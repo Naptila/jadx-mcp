@@ -273,6 +273,9 @@ public final class SafeDecompileSupport {
         OpenOptions wsOpts = session.openOptions();
 
         synchronized (OVERRIDE_PIPELINE_LOCK) {
+            // Ensure hostTop and its inner/inlined anonymous classes start with intact pre-decompile flags
+            // and RenameReasonAttrs even if a prior default decompilation already called ClassNode.unload().
+            session.restorePreDecompileStateForCluster(hostTop);
             Set<ClassNode> cluster = collectOverrideCluster(hostTop, effective.inlineAnonymous());
             Map<ClassNode, ClassStateSnapshot> snapshots = new LinkedHashMap<>();
             for (ClassNode c : cluster) {

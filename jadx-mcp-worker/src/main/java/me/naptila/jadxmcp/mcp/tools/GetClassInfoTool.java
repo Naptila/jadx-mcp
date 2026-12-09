@@ -33,6 +33,7 @@ import kotlin.metadata.KmProperty;
 import kotlin.metadata.jvm.KotlinClassMetadata;
 import me.naptila.jadxmcp.mcp.JadxSessionContext;
 import me.naptila.jadxmcp.mcp.McpTool;
+import me.naptila.jadxmcp.mcp.util.ClassProvenanceResolver;
 import me.naptila.jadxmcp.mcp.util.JsonSchemas;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport;
 import me.naptila.jadxmcp.mcp.util.NodeLookupSupport.ClassLookupResult;
@@ -82,7 +83,7 @@ public final class GetClassInfoTool implements McpTool {
 
     @Override
     public String description() {
-        return "Inspect a class's hierarchy, access modifiers, provenance (source_file, input_file), Kotlin @Metadata summary, R8 merge-host signals, inner classes, fields, and method short IDs without decompiling.";
+        return "Inspect a class's hierarchy, access modifiers, provenance (source_file, input_file, input_container, input_location), Kotlin @Metadata summary, R8 merge-host signals, inner classes, fields, and method short IDs without decompiling.";
     }
 
     @Override
@@ -248,11 +249,7 @@ public final class GetClassInfoTool implements McpTool {
             structured.add("source_file", JsonNull.INSTANCE);
         }
         structured.addProperty("source_file_informative", sourceFileInformative);
-        if (inputFile != null && !inputFile.isBlank()) {
-            structured.addProperty("input_file", inputFile);
-        } else {
-            structured.add("input_file", JsonNull.INSTANCE);
-        }
+        ClassProvenanceResolver.populateProvenance(structured, session, node, inputFile);
         if (renameReason != null && !renameReason.isBlank()) {
             structured.addProperty("rename_reason", renameReason);
         } else {
