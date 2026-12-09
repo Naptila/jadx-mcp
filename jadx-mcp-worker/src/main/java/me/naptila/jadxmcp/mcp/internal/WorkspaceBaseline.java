@@ -6,11 +6,14 @@ import jadx.api.plugins.input.data.attributes.JadxAttrType;
 import jadx.core.dex.attributes.AFlag;
 import jadx.core.dex.attributes.AType;
 import jadx.core.dex.attributes.AttrNode;
+import jadx.core.dex.attributes.nodes.AnonymousClassAttr;
+import jadx.core.dex.attributes.nodes.InlinedAttr;
 import jadx.core.dex.attributes.nodes.RenameReasonAttr;
 import jadx.core.dex.info.AccessInfo;
 import jadx.core.dex.info.ClassInfo;
 import jadx.core.dex.info.FieldInfo;
 import jadx.core.dex.info.MethodInfo;
+import jadx.core.dex.instructions.args.ArgType;
 import jadx.core.dex.nodes.ClassNode;
 import jadx.core.dex.nodes.FieldNode;
 import jadx.core.dex.nodes.MethodNode;
@@ -42,6 +45,7 @@ import java.util.Set;
  */
 public final class WorkspaceBaseline {
     private static final AFlag[] ALL_FLAGS = AFlag.values();
+    private static final ClassNode[] EMPTY_CLASSES = new ClassNode[0];
     private static final FieldNode[] EMPTY_FIELDS = new FieldNode[0];
     private static final MethodNode[] EMPTY_METHODS = new MethodNode[0];
 
@@ -126,23 +130,113 @@ public final class WorkspaceBaseline {
     }
 
     /**
-     * Restores pre-decompile flags, field ordering, constant values, access flags, and {@link RenameReasonAttr}s
-     * across {@code topClass} and all its recursive inner/inlined anonymous classes so subsequent re-decompilation
-     * produces deterministic output without calling {@code deepUnload()} or losing {@code @Override}.
+     * Restores pre-decompile flags, field ordering/types, constant values, access flags, anonymous/inlined
+     * markers, and {@link RenameReasonAttr}s across {@code topClass} and its recursive inner/inlined classes
+     * (and optionally direct {@code dependencies} and {@code codegenDeps}) while clearing transient
+     * decompile-stage {@code PinnedAttribute}s ({@code METHOD_INLINE}, {@code SKIP_MTH_ARGS},
+     * {@code METHOD_THROWS}, {@code METHOD_REPLACE}, {@code FIELD_REPLACE}, {@code FIELD_INIT_INSN}).
      */
     public void prepareTopClassForRedecompile(ClassNode topClass) {
+        prepareTopClassForRedecompile(topClass, false);
+    }
+
+    public void prepareTopClassForRedecompile(ClassNode topClass, boolean includeDependencies) {
         if (topClass == null) {
             return;
         }
         ClassNode rootTop = topClass.getTopParentClass();
         Set<ClassNode> cluster = new LinkedHashSet<>();
-        cluster.add(rootTop);
-        rootTop.getInnerAndInlinedClassesRecursive(cluster);
+        collectClassAndNestedBaseline(rootTop, cluster);
+
+        if (includeDependencies) {
+            for (ClassNode dep : rootTop.getDependencies()) {
+                if (dep != null) {
+                    collectClassAndNestedBaseline(dep.getTopParentClass(), cluster);
+                }
+            }
+            for (ClassNode codegenDep : rootTop.getCodegenDeps()) {
+                if (codegenDep != null) {
+                    collectClassAndNestedBaseline(codegenDep.getTopParentClass(), cluster);
+                }
+            }
+        }
 
         for (ClassNode cls : cluster) {
             ClassBaseline cb = classBaselines.get(cls);
             if (cb != null) {
-                cb.restorePreDecompileState(cls);
+                cb.restorePreDecompileState(cls, true);
+            }
+        }
+    }
+
+    /**
+     * Restores a single {@link ClassNode} (unloading any resident IR to {@link ProcessState#NOT_LOADED})
+     * back to its pre-decompile baseline flags, types, and pinned attributes.
+     */
+    public void restoreClassPreDecompileState(ClassNode cls) {
+        if (cls == null) {
+            return;
+        }
+        ClassBaseline cb = classBaselines.get(cls);
+        if (cb != null) {
+            cb.restorePreDecompileState(cls, true);
+        }
+    }
+
+    /**
+     * Immediately restores pre-decompile {@link AFlag}s (such as {@code METHOD_CANDIDATE_FOR_INLINE},
+     * {@code ANONYMOUS_CONSTRUCTOR}, {@code DONT_GENERATE}, and {@code DONT_RENAME}) and clears transient
+     * decompile-stage {@code PinnedAttribute}s on {@code topClass} and its inner classes right after
+     * JADX's {@code CodeGen} calls {@code ClassNode.unload()} ({@link ProcessState#GENERATED_AND_UNLOADED}),
+     * so neighboring classes never observe wiped flags on cached/unloaded classes.
+     */
+    public void restorePostCodegenBaselineForTopClass(ClassNode topClass) {
+        if (topClass == null) {
+            return;
+        }
+        ClassNode rootTop = topClass.getTopParentClass();
+        restorePostCodegenRecursive(rootTop);
+    }
+
+    /**
+     * Resets all classes in {@code root} that currently hold post-load decompile state
+     * ({@code state != ProcessState.NOT_LOADED}) back to clean pre-decompile baseline state.
+     */
+    public void restoreAllLoadedClassesToBaseline(RootNode root) {
+        if (root == null) {
+            return;
+        }
+        for (ClassNode top : root.getClasses(false)) {
+            if (top.getState() != ProcessState.NOT_LOADED) {
+                prepareTopClassForRedecompile(top, false);
+            }
+        }
+    }
+
+    private void restorePostCodegenRecursive(ClassNode cls) {
+        ClassBaseline cb = classBaselines.get(cls);
+        if (cb != null) {
+            cb.restorePreDecompileState(cls, false);
+        }
+        for (ClassNode inner : cls.getInnerClasses()) {
+            restorePostCodegenRecursive(inner);
+        }
+    }
+
+    private void collectClassAndNestedBaseline(ClassNode cls, Set<ClassNode> sink) {
+        if (cls == null || !sink.add(cls)) {
+            return;
+        }
+        for (ClassNode inner : cls.getInnerClasses()) {
+            collectClassAndNestedBaseline(inner, sink);
+        }
+        for (ClassNode inlined : cls.getInlinedClasses()) {
+            collectClassAndNestedBaseline(inlined, sink);
+        }
+        ClassBaseline cb = classBaselines.get(cls);
+        if (cb != null) {
+            for (ClassNode baseInlined : cb.inlinedClasses) {
+                collectClassAndNestedBaseline(baseInlined, sink);
             }
         }
     }
@@ -209,6 +303,9 @@ public final class WorkspaceBaseline {
         private final String classRenameReason;
         private final long classFlagsMask;
         private final AccessInfo classAccess;
+        private final AnonymousClassAttr anonymousAttr;
+        private final ClassNode inlinedParent;
+        private final ClassNode[] inlinedClasses;
 
         private final FieldNode[] fieldOrder;
         private final String[] fieldAliases;
@@ -216,45 +313,57 @@ public final class WorkspaceBaseline {
         private final long[] fieldFlagsMasks;
         private final AccessInfo[] fieldAccess;
         private final EncodedValue[] fieldConstValues;
+        private final ArgType[] fieldTypes;
 
         private final MethodNode[] methodNodes;
         private final String[] methodAliases;
         private final String[] methodRenameReasons;
         private final long[] methodFlagsMasks;
         private final AccessInfo[] methodAccess;
+        private final boolean[] methodHadOverride;
 
         private ClassBaseline(String shortAlias,
                               String pkgAlias,
                               String classRenameReason,
                               long classFlagsMask,
                               AccessInfo classAccess,
+                              AnonymousClassAttr anonymousAttr,
+                              ClassNode inlinedParent,
+                              ClassNode[] inlinedClasses,
                               FieldNode[] fieldOrder,
                               String[] fieldAliases,
                               String[] fieldRenameReasons,
                               long[] fieldFlagsMasks,
                               AccessInfo[] fieldAccess,
                               EncodedValue[] fieldConstValues,
+                              ArgType[] fieldTypes,
                               MethodNode[] methodNodes,
                               String[] methodAliases,
                               String[] methodRenameReasons,
                               long[] methodFlagsMasks,
-                              AccessInfo[] methodAccess) {
+                              AccessInfo[] methodAccess,
+                              boolean[] methodHadOverride) {
             this.shortAlias = shortAlias;
             this.pkgAlias = pkgAlias;
             this.classRenameReason = classRenameReason;
             this.classFlagsMask = classFlagsMask;
             this.classAccess = classAccess;
+            this.anonymousAttr = anonymousAttr;
+            this.inlinedParent = inlinedParent;
+            this.inlinedClasses = inlinedClasses;
             this.fieldOrder = fieldOrder;
             this.fieldAliases = fieldAliases;
             this.fieldRenameReasons = fieldRenameReasons;
             this.fieldFlagsMasks = fieldFlagsMasks;
             this.fieldAccess = fieldAccess;
             this.fieldConstValues = fieldConstValues;
+            this.fieldTypes = fieldTypes;
             this.methodNodes = methodNodes;
             this.methodAliases = methodAliases;
             this.methodRenameReasons = methodRenameReasons;
             this.methodFlagsMasks = methodFlagsMasks;
             this.methodAccess = methodAccess;
+            this.methodHadOverride = methodHadOverride;
         }
 
         static ClassBaseline capture(ClassNode cls) {
@@ -269,6 +378,11 @@ public final class WorkspaceBaseline {
             String clsReason = clsRr != null ? clsRr.getDescription() : null;
             long clsFlags = captureFlagsMask(cls);
             AccessInfo clsAcc = cls.getAccessFlags();
+            AnonymousClassAttr anonAttr = cls.get(AType.ANONYMOUS_CLASS);
+            InlinedAttr inlAttr = cls.get(AType.INLINED);
+            ClassNode inlParent = inlAttr != null ? inlAttr.getInlineCls() : null;
+            List<ClassNode> inlList = cls.getInlinedClasses();
+            ClassNode[] inlArr = inlList.isEmpty() ? EMPTY_CLASSES : inlList.toArray(EMPTY_CLASSES);
 
             List<FieldNode> fields = cls.getFields();
             int fSize = fields.size();
@@ -278,6 +392,7 @@ public final class WorkspaceBaseline {
             long[] fFlags = null;
             AccessInfo[] fAccess = fSize == 0 ? null : new AccessInfo[fSize];
             EncodedValue[] fConsts = null;
+            ArgType[] fTypes = null;
 
             for (int i = 0; i < fSize; i++) {
                 FieldNode f = fOrder[i];
@@ -310,6 +425,13 @@ public final class WorkspaceBaseline {
                     }
                     fConsts[i] = cv;
                 }
+                ArgType currentType = f.getType();
+                if (!Objects.equals(currentType, fi.getType())) {
+                    if (fTypes == null) {
+                        fTypes = new ArgType[fSize];
+                    }
+                    fTypes[i] = currentType;
+                }
             }
 
             List<MethodNode> methods = cls.getMethods();
@@ -319,6 +441,7 @@ public final class WorkspaceBaseline {
             String[] mReasons = null;
             long[] mFlags = null;
             AccessInfo[] mAccess = mSize == 0 ? null : new AccessInfo[mSize];
+            boolean[] mHadOverride = null;
 
             for (int j = 0; j < mSize; j++) {
                 MethodNode m = mNodes[j];
@@ -344,6 +467,12 @@ public final class WorkspaceBaseline {
                     }
                     mFlags[j] = mm;
                 }
+                if (m.contains(AType.METHOD_OVERRIDE)) {
+                    if (mHadOverride == null) {
+                        mHadOverride = new boolean[mSize];
+                    }
+                    mHadOverride[j] = true;
+                }
             }
 
             return new ClassBaseline(
@@ -352,17 +481,22 @@ public final class WorkspaceBaseline {
                     clsReason,
                     clsFlags,
                     clsAcc,
+                    anonAttr,
+                    inlParent,
+                    inlArr,
                     fOrder,
                     fAliases,
                     fReasons,
                     fFlags,
                     fAccess,
                     fConsts,
+                    fTypes,
                     mNodes,
                     mAliases,
                     mReasons,
                     mFlags,
-                    mAccess
+                    mAccess,
+                    mHadOverride
             );
         }
 
@@ -413,7 +547,7 @@ public final class WorkspaceBaseline {
             }
         }
 
-        void restorePreDecompileState(ClassNode cls) {
+        void restorePreDecompileState(ClassNode cls, boolean unloadIr) {
             // Preserve live RenameReasonAttr if currently attached; if a prior ClassNode.unload() wiped it,
             // recover the baseline RenameReasonAttr whenever the node still carries its baseline alias.
             String effectiveClsReason = resolveEffectiveReason(
@@ -443,19 +577,39 @@ public final class WorkspaceBaseline {
                 effectiveMethodReasons[j] = resolveEffectiveReason(m, m.getAlias(), baseAlias, baseReason);
             }
 
-            if (cls.getState() != ProcessState.NOT_LOADED) {
+            if (unloadIr && cls.getState() != ProcessState.NOT_LOADED) {
                 cls.unload();
                 cls.setState(ProcessState.NOT_LOADED);
             }
 
             cls.setAccessFlags(classAccess);
             restoreFlagsMask(cls, classFlagsMask);
+            if (anonymousAttr != null) {
+                cls.addAttr(anonymousAttr);
+            } else {
+                cls.remove(AType.ANONYMOUS_CLASS);
+            }
+            if (inlinedParent != null) {
+                InlinedAttr existingInl = cls.get(AType.INLINED);
+                if (existingInl == null || existingInl.getInlineCls() != inlinedParent) {
+                    cls.addAttr(new InlinedAttr(inlinedParent));
+                }
+            } else {
+                cls.remove(AType.INLINED);
+            }
+            restoreInlinedClasses(cls);
             applyRenameReason(cls, effectiveClsReason);
             restoreFieldOrder(cls);
 
             for (int i = 0; i < fieldOrder.length; i++) {
                 FieldNode f = fieldOrder[i];
                 f.setAccessFlags(fieldAccess[i]);
+                ArgType expectedType = (fieldTypes != null && fieldTypes[i] != null)
+                        ? fieldTypes[i]
+                        : f.getFieldInfo().getType();
+                if (!Objects.equals(f.getType(), expectedType)) {
+                    f.updateType(expectedType);
+                }
                 restoreFlagsMask(f, fieldFlagsMasks != null ? fieldFlagsMasks[i] : 0L);
                 f.remove(AType.FIELD_REPLACE);
                 f.remove(AType.FIELD_INIT_INSN);
@@ -474,7 +628,42 @@ public final class WorkspaceBaseline {
                 restoreFlagsMask(m, methodFlagsMasks != null ? methodFlagsMasks[j] : 0L);
                 m.remove(AType.METHOD_INLINE);
                 m.remove(AType.METHOD_REPLACE);
+                m.remove(AType.SKIP_MTH_ARGS);
+                m.remove(AType.METHOD_THROWS);
+                if ((methodHadOverride == null || !methodHadOverride[j]) && m.contains(AType.METHOD_OVERRIDE)) {
+                    m.remove(AType.METHOD_OVERRIDE);
+                }
                 applyRenameReason(m, effectiveMethodReasons[j]);
+            }
+        }
+
+        private void restoreInlinedClasses(ClassNode cls) {
+            List<ClassNode> live = cls.getInlinedClasses();
+            if (inlinedClasses.length == 0) {
+                if (!live.isEmpty()) {
+                    live.clear();
+                }
+                return;
+            }
+            if (live.size() == inlinedClasses.length) {
+                boolean same = true;
+                for (int i = 0; i < inlinedClasses.length; i++) {
+                    if (live.get(i) != inlinedClasses[i]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    return;
+                }
+            }
+            if (!live.isEmpty()) {
+                live.clear();
+                Collections.addAll(live, inlinedClasses);
+            } else {
+                for (ClassNode inl : inlinedClasses) {
+                    cls.addInlinedClass(inl);
+                }
             }
         }
 

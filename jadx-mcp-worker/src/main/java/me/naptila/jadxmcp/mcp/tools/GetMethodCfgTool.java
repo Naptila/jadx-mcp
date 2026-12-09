@@ -8,7 +8,10 @@ import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
 import jadx.api.JavaMethod;
 import jadx.core.dex.attributes.AFlag;
+import jadx.core.dex.attributes.AType;
 import jadx.core.dex.attributes.nodes.LoopInfo;
+import jadx.core.dex.attributes.nodes.MethodThrowsAttr;
+import jadx.core.dex.attributes.nodes.RenameReasonAttr;
 import jadx.core.dex.info.AccessInfo;
 import jadx.core.dex.info.ClassInfo;
 import jadx.core.dex.info.MethodInfo;
@@ -242,6 +245,9 @@ public final class GetMethodCfgTool implements McpTool {
         }
 
         EnumSet<AFlag> savedFlags = snapshotFlags(mthNode);
+        RenameReasonAttr savedRenameReason = mthNode.get(AType.RENAME_REASON);
+        String savedReasonDesc = savedRenameReason != null ? savedRenameReason.getDescription() : null;
+        MethodThrowsAttr savedThrowsAttr = mthNode.get(AType.METHOD_THROWS);
         try {
             mthNode.unload();
             mthNode.load();
@@ -382,6 +388,16 @@ public final class GetMethodCfgTool implements McpTool {
             try {
                 mthNode.unload();
                 restoreFlags(mthNode, savedFlags);
+                if (savedReasonDesc != null && !savedReasonDesc.isEmpty()) {
+                    mthNode.addAttr(new RenameReasonAttr(savedReasonDesc));
+                } else {
+                    mthNode.remove(AType.RENAME_REASON);
+                }
+                if (savedThrowsAttr != null) {
+                    mthNode.addAttr(savedThrowsAttr);
+                } else {
+                    mthNode.remove(AType.METHOD_THROWS);
+                }
             } catch (Throwable ignored) {
                 // Never mask result during cleanup.
             }

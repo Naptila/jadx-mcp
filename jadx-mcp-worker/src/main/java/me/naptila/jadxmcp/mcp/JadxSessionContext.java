@@ -361,9 +361,27 @@ public final class JadxSessionContext implements AutoCloseable {
     }
 
     public void restorePreDecompileStateForCluster(ClassNode topClass) {
+        restorePreDecompileStateForCluster(topClass, false);
+    }
+
+    public void restorePreDecompileStateForCluster(ClassNode topClass, boolean includeDependencies) {
         WorkspaceBaseline baseline = workspaceBaseline;
         if (baseline != null && topClass != null) {
-            baseline.prepareTopClassForRedecompile(topClass);
+            baseline.prepareTopClassForRedecompile(topClass, includeDependencies);
+        }
+    }
+
+    public void restorePreDecompileStateForClass(ClassNode cls) {
+        WorkspaceBaseline baseline = workspaceBaseline;
+        if (baseline != null && cls != null) {
+            baseline.restoreClassPreDecompileState(cls);
+        }
+    }
+
+    public void restorePostCodegenStateForTopClass(ClassNode topClass) {
+        WorkspaceBaseline baseline = workspaceBaseline;
+        if (baseline != null && topClass != null) {
+            baseline.restorePostCodegenBaselineForTopClass(topClass);
         }
     }
 
@@ -584,7 +602,10 @@ public final class JadxSessionContext implements AutoCloseable {
                 codeCache.clear();
             }
             for (JavaClass topClass : current.getClasses()) {
-                evictTopClassCacheOnly(topClass, baseline);
+                evictTopClassCacheOnly(topClass, baseline, false);
+            }
+            if (baseline != null) {
+                baseline.restoreAllLoadedClassesToBaseline(current.getRoot());
             }
             return;
         }
@@ -594,8 +615,11 @@ public final class JadxSessionContext implements AutoCloseable {
                 codeCache.remove(oldKey);
             }
         }
+        if (baseline != null) {
+            baseline.restoreAllLoadedClassesToBaseline(current.getRoot());
+        }
         for (JavaClass topClass : topTargets) {
-            evictTopClassCacheOnly(topClass, baseline);
+            evictTopClassCacheOnly(topClass, baseline, true);
         }
     }
 
@@ -603,7 +627,9 @@ public final class JadxSessionContext implements AutoCloseable {
      * Evicts cached {@code ICodeInfo} without calling {@code JavaClass.unload()} / {@code ClassNode.deepUnload()},
      * preserving {@link AType#METHOD_OVERRIDE} while restoring pre-decompile flags and {@link AType#RENAME_REASON}.
      */
-    private void evictTopClassCacheOnly(JavaClass topClass, WorkspaceBaseline baseline) {
+    private void evictTopClassCacheOnly(JavaClass topClass,
+                                        WorkspaceBaseline baseline,
+                                        boolean includeDependencies) {
         if (topClass == null) {
             return;
         }
@@ -615,7 +641,7 @@ public final class JadxSessionContext implements AutoCloseable {
                 codeCache.remove(topClass.getRawName());
             }
             if (baseline != null) {
-                baseline.prepareTopClassForRedecompile(topNode);
+                baseline.prepareTopClassForRedecompile(topNode, includeDependencies);
             }
         } catch (RuntimeException ignored) {
             // Best-effort cache eviction.

@@ -8,20 +8,30 @@ import jadx.api.ICodeInfo;
 import jadx.api.JadxArgs;
 import jadx.api.JadxDecompiler;
 import jadx.api.JavaClass;
+import jadx.api.plugins.input.data.annotations.EncodedValue;
+import jadx.api.plugins.input.data.attributes.JadxAttrType;
 import jadx.core.Jadx;
 import jadx.core.ProcessClass;
 import jadx.core.dex.attributes.AFlag;
 import jadx.core.dex.attributes.AType;
 import jadx.core.dex.attributes.AttrNode;
+import jadx.core.dex.attributes.FieldInitInsnAttr;
 import jadx.core.dex.attributes.nodes.AnonymousClassAttr;
 import jadx.core.dex.attributes.nodes.DecompileModeOverrideAttr;
 import jadx.core.dex.attributes.nodes.FieldReplaceAttr;
 import jadx.core.dex.attributes.nodes.InlinedAttr;
 import jadx.core.dex.attributes.nodes.MethodInlineAttr;
+import jadx.core.dex.attributes.nodes.MethodOverrideAttr;
 import jadx.core.dex.attributes.nodes.MethodReplaceAttr;
+import jadx.core.dex.attributes.nodes.MethodThrowsAttr;
 import jadx.core.dex.attributes.nodes.RenameReasonAttr;
+import jadx.core.dex.attributes.nodes.SkipMethodArgsAttr;
 import jadx.core.dex.info.AccessInfo;
+import jadx.core.dex.info.ClassInfo;
+import jadx.core.dex.info.FieldInfo;
+import jadx.core.dex.info.MethodInfo;
 import jadx.core.dex.instructions.InvokeCustomNode;
+import jadx.core.dex.instructions.args.ArgType;
 import jadx.core.dex.nodes.ClassNode;
 import jadx.core.dex.nodes.FieldNode;
 import jadx.core.dex.nodes.InsnNode;
@@ -45,12 +55,15 @@ import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -135,7 +148,7 @@ public final class SafeDecompileSupport {
                                              JavaClass codeHost,
                                              String requestedMode,
                                              boolean allowFallbackRetry) {
-        return decompile(session, codeHost, requestedMode, PipelineOverrides.NONE, allowFallbackRetry);
+        return decompile(session, codeHost, requestedMode, PipelineOverrides.NONE, allowFallbackRetry, false);
     }
 
     public static DecompileOutcome decompile(JadxSessionContext session,
@@ -143,9 +156,19 @@ public final class SafeDecompileSupport {
                                              String requestedMode,
                                              PipelineOverrides overrides,
                                              boolean allowFallbackRetry) {
+        return decompile(session, codeHost, requestedMode, overrides, allowFallbackRetry, true);
+    }
+
+    public static DecompileOutcome decompile(JadxSessionContext session,
+                                             JavaClass codeHost,
+                                             String requestedMode,
+                                             PipelineOverrides overrides,
+                                             boolean allowFallbackRetry,
+                                             boolean resetDependenciesOnMiss) {
         EffectivePipelineOptions effective = resolveEffectiveOptions(session, requestedMode, overrides);
         String effectiveMode = effective.mode();
         ClassNode clsNode = codeHost.getClassNode();
+        ClassNode topNode = clsNode.getTopParentClass();
         String rawName = codeHost.getRawName();
 
         PoisonClassRecord poisoned = session.getPoisonClass(rawName);
@@ -164,16 +187,26 @@ public final class SafeDecompileSupport {
             ICodeInfo codeInfo;
             if (!effective.cacheBypassed()) {
                 BoundedLruCodeCache cache = session.codeCache();
-                if ((cache == null || !cache.contains(rawName))
-                        && clsNode.getState() == ProcessState.GENERATED_AND_UNLOADED) {
-                    session.restorePreDecompileStateForCluster(clsNode.getTopParentClass());
+                boolean cacheHit = cache != null
+                        && (cache.contains(rawName) || cache.contains(codeHost.getFullName()));
+                if (!cacheHit) {
+                    if (resetDependenciesOnMiss || clsNode.getState() == ProcessState.GENERATED_AND_UNLOADED) {
+                        session.restorePreDecompileStateForCluster(topNode, resetDependenciesOnMiss);
+                    }
                 }
                 codeInfo = codeHost.getCodeInfo();
+                if (!cacheHit) {
+                    session.restorePostCodegenStateForTopClass(topNode);
+                }
             } else if (overrides == null || overrides.isEmpty()) {
                 // Pure mode-only override ('simple' / 'fallback' / 'auto' / 'restructure').
                 DecompilationMode overrideMode = effective.modeEnum();
                 if (overrideMode == DecompilationMode.SIMPLE || overrideMode == DecompilationMode.FALLBACK) {
-                    codeInfo = clsNode.decompileWithMode(overrideMode);
+                    try {
+                        codeInfo = clsNode.decompileWithMode(overrideMode);
+                    } finally {
+                        session.restorePreDecompileStateForCluster(topNode, false);
+                    }
                 } else {
                     codeInfo = decompileWithCustomPipeline(session, clsNode, effective);
                 }
@@ -278,11 +311,23 @@ public final class SafeDecompileSupport {
         OpenOptions wsOpts = session.openOptions();
 
         synchronized (OVERRIDE_PIPELINE_LOCK) {
-            // Ensure hostTop and its inner/inlined anonymous classes start with intact pre-decompile flags
-            // and RenameReasonAttrs even if a prior default decompilation already called ClassNode.unload().
-            session.restorePreDecompileStateForCluster(hostTop);
-            Set<ClassNode> cluster = collectOverrideCluster(hostTop, effective.inlineAnonymous());
-            Map<ClassNode, ClassStateSnapshot> snapshots = new LinkedHashMap<>();
+            Map<ClassNode, ProcessState> preNonIdleTopStates = new IdentityHashMap<>();
+            for (ClassNode top : root.getClasses(false)) {
+                ProcessState st = top.getState();
+                if (st != ProcessState.NOT_LOADED) {
+                    preNonIdleTopStates.put(top, st);
+                }
+            }
+
+            Set<ClassNode> cluster = collectOverrideCluster(hostTop);
+            // Reset every class in the target cluster (including dependencies, codegenDeps, and inner/synthetic
+            // classes) to clean post-preDecompile baseline state BEFORE snapshotting so we never capture dirty
+            // PROCESS_COMPLETE attributes or wipe restored pre-decompile AFlags via a post-snapshot unload().
+            for (ClassNode c : cluster) {
+                session.restorePreDecompileStateForClass(c);
+            }
+
+            Map<ClassNode, ClassStateSnapshot> snapshots = new LinkedHashMap<>(cluster.size());
             for (ClassNode c : cluster) {
                 snapshots.put(c, ClassStateSnapshot.capture(c));
             }
@@ -301,12 +346,7 @@ public final class SafeDecompileSupport {
                 liveArgs.setInlineAnonymousClasses(effective.inlineAnonymous());
                 liveArgs.setDecompilationMode(effective.modeEnum());
 
-                // 2. Reset IR and adjust pre-decompile inline/anonymous markers across the target cluster.
-                for (ClassNode c : cluster) {
-                    c.unload();
-                    c.setState(ProcessState.NOT_LOADED);
-                }
-
+                // 2. Adjust pre-decompile inline/anonymous markers across the target cluster.
                 if (!effective.inlineAnonymous()) {
                     for (ClassNode c : cluster) {
                         c.remove(AType.ANONYMOUS_CLASS);
@@ -320,6 +360,9 @@ public final class SafeDecompileSupport {
                         }
                         for (MethodNode m : c.getMethods()) {
                             m.remove(AFlag.ANONYMOUS_CONSTRUCTOR);
+                            if (m.isConstructor()) {
+                                m.remove(AFlag.METHOD_CANDIDATE_FOR_INLINE);
+                            }
                         }
                         for (FieldNode f : c.getFields()) {
                             f.remove(AFlag.INLINE_INSTANCE_FIELD);
@@ -353,8 +396,8 @@ public final class SafeDecompileSupport {
                     }
                 }
 
-                // 3. Build isolated ProcessClass pass pipeline (filtering out listener-duplicating visitors
-                // or AnonymousClassVisitor / InvokeCustom inline flags as requested).
+                // 3. Build isolated ProcessClass pass pipeline (filtering out AnonymousClassVisitor / InvokeCustom
+                // inline flags as requested) and mirror JADX ProcessClass.generateCode execution order.
                 List<IDexTreeVisitor> passes = buildOverridePasses(liveArgs, effective);
                 ProcessClass overrideProcessor = new ProcessClass(passes);
                 overrideProcessor.initPasses(root);
@@ -363,16 +406,24 @@ public final class SafeDecompileSupport {
                     hostTop.addAttr(new DecompileModeOverrideAttr(effective.modeEnum()));
                 }
 
-                // Process codegenDeps (e.g. inlined anonymous / D8 synthetic lambda classes) with the override pipeline first.
-                if (effective.inlineAnonymous()) {
+                for (ClassNode depCls : new ArrayList<>(hostTop.getDependencies())) {
+                    ClassNode depTop = depCls.getTopParentClass();
+                    if (depTop != hostTop) {
+                        overrideProcessor.forceProcess(depTop);
+                    }
+                }
+
+                if (effective.inlineAnonymous() && !hostTop.getCodegenDeps().isEmpty()) {
+                    overrideProcessor.forceProcess(hostTop);
                     for (ClassNode dep : new ArrayList<>(hostTop.getCodegenDeps())) {
-                        if (dep != hostTop && cluster.contains(dep)) {
-                            overrideProcessor.forceProcess(dep.getTopParentClass());
+                        ClassNode depTop = dep.getTopParentClass();
+                        if (depTop != hostTop) {
+                            overrideProcessor.forceProcess(depTop);
                         }
                     }
                     for (ClassNode inl : new ArrayList<>(hostTop.getInlinedClasses())) {
                         ClassNode inlTop = inl.getTopParentClass();
-                        if (inlTop != hostTop && cluster.contains(inlTop)) {
+                        if (inlTop != hostTop) {
                             overrideProcessor.forceProcess(inlTop);
                         }
                     }
@@ -383,11 +434,26 @@ public final class SafeDecompileSupport {
             } finally {
                 hostTop.remove(AType.DECOMPILE_MODE_OVERRIDE);
                 for (Map.Entry<ClassNode, ClassStateSnapshot> entry : snapshots.entrySet()) {
+                    ClassNode cls = entry.getKey();
                     try {
-                        entry.getKey().unload();
-                        entry.getValue().restore(entry.getKey());
+                        cls.unload();
+                        session.restorePreDecompileStateForClass(cls);
+                        entry.getValue().restore(cls);
                     } catch (Throwable ignored) {
                         // Best-effort per-class state restoration.
+                    }
+                }
+                for (ClassNode top : root.getClasses(false)) {
+                    if (snapshots.containsKey(top)) {
+                        continue;
+                    }
+                    ProcessState curState = top.getState();
+                    if (curState != ProcessState.NOT_LOADED && preNonIdleTopStates.get(top) != curState) {
+                        try {
+                            session.restorePreDecompileStateForCluster(top, false);
+                        } catch (Throwable ignored) {
+                            // Best-effort transitive dependency rollback.
+                        }
                     }
                 }
                 liveArgs.setDecompilationMode(savedMode);
@@ -432,30 +498,23 @@ public final class SafeDecompileSupport {
         return filtered;
     }
 
-    private static Set<ClassNode> collectOverrideCluster(ClassNode hostTop, boolean effectiveInlineAnonymous) {
+    private static Set<ClassNode> collectOverrideCluster(ClassNode hostTop) {
         Set<ClassNode> cluster = new LinkedHashSet<>();
         addClassWithInnersAndInlined(hostTop, cluster);
         for (ClassNode dep : hostTop.getCodegenDeps()) {
             addClassWithInnersAndInlined(dep.getTopParentClass(), cluster);
         }
         for (ClassNode dep : hostTop.getDependencies()) {
-            String shortName = dep.getClassInfo().getShortName();
-            if (dep.contains(AType.ANONYMOUS_CLASS)
-                    || dep.getAccessFlags().isSynthetic()
-                    || shortName.contains("$")) {
-                addClassWithInnersAndInlined(dep.getTopParentClass(), cluster);
-            }
+            addClassWithInnersAndInlined(dep.getTopParentClass(), cluster);
         }
-        if (effectiveInlineAnonymous) {
-            // Also include direct callee classes of hostTop methods that could be synthetic lambdas or accessors.
-            for (ClassNode existing : new ArrayList<>(cluster)) {
-                for (MethodNode mth : existing.getMethods()) {
-                    for (MethodNode used : mth.getUsed()) {
-                        ClassNode usedTop = used.getTopParentClass();
-                        if (usedTop != null && (usedTop.getAccessFlags().isSynthetic()
-                                || usedTop.getClassInfo().getShortName().contains("$"))) {
-                            addClassWithInnersAndInlined(usedTop, cluster);
-                        }
+        // Also include direct synthetic/inner callee top classes of cluster methods.
+        for (ClassNode existing : new ArrayList<>(cluster)) {
+            for (MethodNode mth : existing.getMethods()) {
+                for (MethodNode used : mth.getUsed()) {
+                    ClassNode usedTop = used.getTopParentClass();
+                    if (usedTop != null && (usedTop.getAccessFlags().isSynthetic()
+                            || usedTop.getClassInfo().getShortName().contains("$"))) {
+                        addClassWithInnersAndInlined(usedTop, cluster);
                     }
                 }
             }
@@ -698,37 +757,68 @@ public final class SafeDecompileSupport {
     private record FieldStateSnapshot(
             FieldNode field,
             int defPos,
+            String alias,
+            ArgType type,
             AccessInfo accessFlags,
             EnumSet<AFlag> flags,
+            EncodedValue constValue,
             FieldReplaceAttr fieldReplaceAttr,
-            RenameReasonAttr renameReasonAttr
+            FieldInitInsnAttr fieldInitAttr,
+            RenameReasonAttr renameReasonAttr,
+            List<MethodNode> useIn
     ) {
         static FieldStateSnapshot capture(FieldNode f) {
+            FieldInfo fi = f.getFieldInfo();
             RenameReasonAttr rr = f.get(AType.RENAME_REASON);
             return new FieldStateSnapshot(
                     f,
                     f.getDefPosition(),
+                    fi.hasAlias() ? fi.getAlias() : null,
+                    f.getType(),
                     f.getAccessFlags(),
                     captureFlags(f),
+                    f.get(JadxAttrType.CONSTANT_VALUE),
                     f.get(AType.FIELD_REPLACE),
-                    rr != null ? new RenameReasonAttr(rr.getDescription()) : null
+                    f.get(AType.FIELD_INIT_INSN),
+                    rr != null ? new RenameReasonAttr(rr.getDescription()) : null,
+                    new ArrayList<>(f.getUseIn())
             );
         }
 
         void restore() {
             field.setDefPosition(defPos);
+            FieldInfo fi = field.getFieldInfo();
+            if (alias != null) {
+                fi.setAlias(alias);
+            } else {
+                fi.removeAlias();
+            }
+            if (!Objects.equals(field.getType(), type)) {
+                field.updateType(type);
+            }
             field.setAccessFlags(accessFlags);
             restoreFlags(field, flags);
+            if (constValue != null) {
+                field.addAttr(constValue);
+            } else {
+                field.remove(JadxAttrType.CONSTANT_VALUE);
+            }
             if (fieldReplaceAttr != null) {
                 field.addAttr(fieldReplaceAttr);
             } else {
                 field.remove(AType.FIELD_REPLACE);
+            }
+            if (fieldInitAttr != null) {
+                field.addAttr(fieldInitAttr);
+            } else {
+                field.remove(AType.FIELD_INIT_INSN);
             }
             if (renameReasonAttr != null) {
                 field.addAttr(renameReasonAttr);
             } else {
                 field.remove(AType.RENAME_REASON);
             }
+            field.setUseIn(new ArrayList<>(useIn));
         }
     }
 
@@ -740,19 +830,26 @@ public final class SafeDecompileSupport {
             EnumSet<AFlag> flags,
             MethodInlineAttr inlineAttr,
             MethodReplaceAttr replaceAttr,
+            SkipMethodArgsAttr skipArgsAttr,
+            MethodThrowsAttr throwsAttr,
+            MethodOverrideAttr overrideAttr,
             RenameReasonAttr renameReasonAttr,
             List<MethodNode> useIn
     ) {
         static MethodStateSnapshot capture(MethodNode m) {
+            MethodInfo mi = m.getMethodInfo();
             RenameReasonAttr rr = m.get(AType.RENAME_REASON);
             return new MethodStateSnapshot(
                     m,
                     m.getDefPosition(),
-                    m.getMethodInfo().getAlias(),
+                    mi.hasAlias() ? mi.getAlias() : null,
                     m.getAccessFlags(),
                     captureFlags(m),
                     m.get(AType.METHOD_INLINE),
                     m.get(AType.METHOD_REPLACE),
+                    m.get(AType.SKIP_MTH_ARGS),
+                    m.get(AType.METHOD_THROWS),
+                    m.get(AType.METHOD_OVERRIDE),
                     rr != null ? new RenameReasonAttr(rr.getDescription()) : null,
                     new ArrayList<>(m.getUseIn())
             );
@@ -760,7 +857,12 @@ public final class SafeDecompileSupport {
 
         void restore() {
             method.setDefPosition(defPos);
-            method.getMethodInfo().setAlias(alias);
+            MethodInfo mi = method.getMethodInfo();
+            if (alias != null) {
+                mi.setAlias(alias);
+            } else {
+                mi.removeAlias();
+            }
             method.setAccessFlags(accessFlags);
             restoreFlags(method, flags);
             if (inlineAttr != null) {
@@ -772,6 +874,21 @@ public final class SafeDecompileSupport {
                 method.addAttr(replaceAttr);
             } else {
                 method.remove(AType.METHOD_REPLACE);
+            }
+            if (skipArgsAttr != null) {
+                method.addAttr(skipArgsAttr);
+            } else {
+                method.remove(AType.SKIP_MTH_ARGS);
+            }
+            if (throwsAttr != null) {
+                method.addAttr(throwsAttr);
+            } else {
+                method.remove(AType.METHOD_THROWS);
+            }
+            if (overrideAttr != null) {
+                method.addAttr(overrideAttr);
+            } else {
+                method.remove(AType.METHOD_OVERRIDE);
             }
             if (renameReasonAttr != null) {
                 method.addAttr(renameReasonAttr);
@@ -785,11 +902,14 @@ public final class SafeDecompileSupport {
     private record ClassStateSnapshot(
             ProcessState state,
             int defPos,
+            String shortAlias,
+            String pkgAlias,
             AccessInfo accessFlags,
             EnumSet<AFlag> flags,
             AnonymousClassAttr anonymousAttr,
             InlinedAttr inlinedAttr,
             RenameReasonAttr renameReasonAttr,
+            List<FieldNode> fieldOrder,
             List<ClassNode> inlinedClasses,
             List<ClassNode> codegenDeps,
             List<ClassNode> dependencies,
@@ -799,6 +919,13 @@ public final class SafeDecompileSupport {
             List<MethodStateSnapshot> methods
     ) {
         static ClassStateSnapshot capture(ClassNode cls) {
+            ClassInfo clsInfo = cls.getClassInfo();
+            String shortAlias = !clsInfo.getAliasShortName().equals(clsInfo.getShortName())
+                    ? clsInfo.getAliasShortName()
+                    : null;
+            String pkgAlias = (!clsInfo.isInner() && clsInfo.hasAliasPkg())
+                    ? clsInfo.getAliasPkg()
+                    : null;
             List<FieldStateSnapshot> fieldSnaps = new ArrayList<>(cls.getFields().size());
             for (FieldNode f : cls.getFields()) {
                 fieldSnaps.add(FieldStateSnapshot.capture(f));
@@ -811,11 +938,14 @@ public final class SafeDecompileSupport {
             return new ClassStateSnapshot(
                     cls.getState(),
                     cls.getDefPosition(),
+                    shortAlias,
+                    pkgAlias,
                     cls.getAccessFlags(),
                     captureFlags(cls),
                     cls.get(AType.ANONYMOUS_CLASS),
                     cls.get(AType.INLINED),
                     rr != null ? new RenameReasonAttr(rr.getDescription()) : null,
+                    new ArrayList<>(cls.getFields()),
                     new ArrayList<>(cls.getInlinedClasses()),
                     new ArrayList<>(cls.getCodegenDeps()),
                     new ArrayList<>(cls.getDependencies()),
@@ -838,6 +968,19 @@ public final class SafeDecompileSupport {
                     : state;
             cls.setState(restoredState);
             cls.setDefPosition(defPos);
+            ClassInfo clsInfo = cls.getClassInfo();
+            String curShort = clsInfo.getAliasShortName();
+            String targetShort = shortAlias != null ? shortAlias : clsInfo.getShortName();
+            String curPkg = (!clsInfo.isInner() && clsInfo.hasAliasPkg()) ? clsInfo.getAliasPkg() : null;
+            if (!Objects.equals(curShort, targetShort) || !Objects.equals(curPkg, pkgAlias)) {
+                clsInfo.removeAlias();
+                if (!clsInfo.isInner() && pkgAlias != null) {
+                    clsInfo.changePkg(pkgAlias);
+                }
+                if (shortAlias != null) {
+                    clsInfo.changeShortName(shortAlias);
+                }
+            }
             cls.setAccessFlags(accessFlags);
             restoreFlags(cls, flags);
 
@@ -857,10 +1000,16 @@ public final class SafeDecompileSupport {
                 cls.remove(AType.RENAME_REASON);
             }
 
+            List<FieldNode> liveFields = cls.getFields();
+            if (liveFields.size() == fieldOrder.size() && !liveFields.equals(fieldOrder)) {
+                liveFields.clear();
+                liveFields.addAll(fieldOrder);
+            }
+
             if (!cls.getInlinedClasses().isEmpty() || !inlinedClasses.isEmpty()) {
                 if (!cls.getInlinedClasses().isEmpty()) {
                     cls.getInlinedClasses().clear();
-                    cls.getInlinedClasses().addAll(inlinedClasses);
+                    Collections.addAll(cls.getInlinedClasses(), inlinedClasses.toArray(new ClassNode[0]));
                 } else {
                     for (ClassNode inl : inlinedClasses) {
                         cls.addInlinedClass(inl);
