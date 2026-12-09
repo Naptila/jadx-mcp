@@ -163,6 +163,11 @@ public final class SafeDecompileSupport {
         try {
             ICodeInfo codeInfo;
             if (!effective.cacheBypassed()) {
+                BoundedLruCodeCache cache = session.codeCache();
+                if ((cache == null || !cache.contains(rawName))
+                        && clsNode.getState() == ProcessState.GENERATED_AND_UNLOADED) {
+                    session.restorePreDecompileStateForCluster(clsNode.getTopParentClass());
+                }
                 codeInfo = codeHost.getCodeInfo();
             } else if (overrides == null || overrides.isEmpty()) {
                 // Pure mode-only override ('simple' / 'fallback' / 'auto' / 'restructure').
@@ -557,6 +562,7 @@ public final class SafeDecompileSupport {
                 if (evictDefaultCache) {
                     node.unloadFromCache();
                 }
+                session.restorePreDecompileStateForCluster(node.getTopParentClass());
             } catch (Throwable ignored) {
                 // Best-effort IR unload.
             }
@@ -575,6 +581,31 @@ public final class SafeDecompileSupport {
                     cache.clear();
                 }
             }
+            System.gc();
+        }
+    }
+
+    /**
+     * Unloads transient {@link ProcessState#PROCESS_COMPLETE} dependency classes when heap pressure rises
+     * during large batch sweeps (such as {@code export_sources} or {@code search_code}), restoring their
+     * baseline pre-decompile flags without touching {@link BoundedLruCodeCache} or {@code @Override} attributes.
+     */
+    public static void releaseProcessedDependenciesUnderPressure(JadxSessionContext session) {
+        if (currentHeapRatio() < SAFE_HEAP_RATIO_FOR_FALLBACK_RETRY) {
+            return;
+        }
+        JadxDecompiler decompiler = session.requireDecompiler();
+        for (ClassNode clsNode : decompiler.getRoot().getClasses(false)) {
+            if (clsNode.getState() == ProcessState.PROCESS_COMPLETE) {
+                try {
+                    clsNode.unload();
+                    session.restorePreDecompileStateForCluster(clsNode);
+                } catch (Throwable ignored) {
+                    // Best-effort dependency IR unload.
+                }
+            }
+        }
+        if (currentHeapRatio() >= HIGH_HEAP_RATIO_FOR_GC) {
             System.gc();
         }
     }

@@ -140,7 +140,8 @@ public final class SearchCodeTool implements McpTool {
             }
             JavaClass cls = candidateClasses.get(clsIdx);
 
-            boolean wasCached = cache != null && cache.contains(cls.getFullName());
+            boolean wasCached = cache != null
+                    && (cache.contains(cls.getRawName()) || cache.contains(cls.getFullName()));
             scannedClasses++;
             DecompileOutcome outcome = SafeDecompileSupport.decompile(session, cls, "default", false);
             if (!outcome.ok()) {

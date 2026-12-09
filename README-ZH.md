@@ -138,7 +138,7 @@ uv tool install --force .
 | `decompile_method` | 反编译单个方法 | 严格锚定声明节点，支持缓存隔离的单次 `mode`/`replace_consts`/`inline_methods`/`inline_anonymous` 覆盖、`body_status`、`attached_comments`、分页与重载候选提示 |
 | `get_method_cfg` | 提取单方法控制流图 | 支持 `cfg`/`region`/`raw` 模式基本块、字节码偏移区间、前驱/后继、显式 `switch` 键值->目标块表、异常边、区域树与紧凑 Graphviz `dot`（默认 `include_dot=true`，与指令摘要共享联合 `max_chars` 预算），内置毒丸类原始 JVM 字节码 CFG 回退 |
 | `get_class_smali` | 获取 Dalvik Smali 或 JVM 字节码 | 自动标注 `assembly_dialect`（`dalvik_smali` / `jvm_bytecode`），支持完整 `.end method` 单方法切片、`insn_offsets` 指令偏移分页游标（`insn_offsets_offset`/`max_insn_offsets`，默认 `512`）与 `if_sha256` |
-| `export_sources` | 批量导出源码/资源/Gradle 工程 | 支持导出到空目录或原子打包 `.zip`，保留当前会话重命名与注释，报告 `total_bytes` 并自动跳过已知字节码解码毒丸类 |
+| `export_sources` | 批量导出源码/资源/Gradle 工程 | 直接复用当前活动会话导出至目录或原子 `.zip`（无需二次重载工作区，完整保留 `verify_dex_checksum=false` 输入、实时重命名与注释，支持 `package_filter`/`class_filter`/`resource_filter` 同时匹配原始名与别名，报告 `matched_classes`、`exported_files`、`skipped_poison_classes` 与 `total_bytes`） |
 
 ### 资源解码、容器检查、搜索与交叉引用（9 个）
 

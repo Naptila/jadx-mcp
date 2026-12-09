@@ -138,7 +138,7 @@ Lifecycle tools do not take `database` (except `jadx_save`, `jadx_close`, and `s
 | `decompile_method` | Slice decompiled Java source for one method with cache-isolated per-call overrides (`mode`, `replace_consts`, `inline_methods`, `inline_anonymous`), `body_status` (`recovered_body`, `declaration_only`, `partial_or_stub`, `source_unavailable`), `attached_comments`, pagination, and overload disambiguation |
 | `get_method_cfg` | Extract a method's control-flow graph (`cfg`, `region`, or `raw` basic blocks, bytecode offset ranges, predecessors/successors, explicit `switch` key->block tables, exception-handler edges, region tree, and Graphviz `dot` with `include_dot=true` default under a combined `max_chars` budget) with poison-class raw JVM bytecode CFG fallback |
 | `get_class_smali` | Disassemble Dalvik Smali (`dalvik_smali`) or JVM bytecode (`jvm_bytecode`) for a full class or single method (including `insn_offsets` metadata with `insn_offsets_offset`/`max_insn_offsets` cursor pagination, default `512`) |
-| `export_sources` | Batch-export Java sources, decoded resources, or a Gradle project to a directory or `.zip` with `total_bytes` reporting |
+| `export_sources` | Batch-export Java sources, decoded resources, or a Gradle project directly from the live session (preserving `verify_dex_checksum=false` inputs, renames, comments, and poison-class containment without workspace reload; supports `package_filter`/`class_filter`/`resource_filter` across raw and renamed names and reports `matched_classes`, `exported_files`, `skipped_poison_classes`, and `total_bytes`) |
 
 ### Resources, Archive Inspection, Search & Xrefs (9 tools)
 
