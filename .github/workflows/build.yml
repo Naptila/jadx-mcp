@@ -1,0 +1,181 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  worker:
+    name: Worker (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    defaults:
+      run:
+        working-directory: jadx-mcp-worker
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: gradle
+          cache-dependency-path: |
+            jadx-mcp-worker/*.gradle*
+            jadx-mcp-worker/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Build worker
+        if: runner.os != 'Windows'
+        run: ./gradlew clean build --no-daemon
+
+      - name: Build worker
+        if: runner.os == 'Windows'
+        run: .\gradlew.bat clean build --no-daemon
+
+      - name: Upload worker JAR
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jadx-mcp-worker
+          path: |
+            jadx-mcp-worker/build/libs/*.jar
+            !jadx-mcp-worker/build/libs/*-plain.jar
+            !jadx-mcp-worker/build/libs/*-sources.jar
+            !jadx-mcp-worker/build/libs/*-javadoc.jar
+          if-no-files-found: error
+          retention-days: 14
+
+  bridge:
+    name: Bridge (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    defaults:
+      run:
+        working-directory: jadx-mcp-bridge
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@f98e06938123ccabd21905ea5d0069192241f9f1 # v8.3.2
+        with:
+          version: "0.11.25"
+          python-version: "3.11"
+          working-directory: jadx-mcp-bridge
+          enable-cache: true
+          cache-dependency-glob: jadx-mcp-bridge/uv.lock
+
+      - name: Install locked environment
+        run: uv sync --frozen
+
+      - name: Build bridge distributions
+        run: uv build --out-dir dist
+
+      - name: Install bridge tool
+        if: runner.os == 'Linux'
+        run: |
+          uv tool install --force dist/jadx_mcp_bridge-*.whl
+          uv tool list
+
+      - name: Upload bridge distributions
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jadx-mcp-bridge
+          path: |
+            jadx-mcp-bridge/dist/*.whl
+            jadx-mcp-bridge/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - worker
+      - bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: jadx-mcp-*
+          path: release
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREV_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          ENDPOINT="repos/$GITHUB_REPOSITORY/commits?sha=$GITHUB_REF_NAME&per_page=100"
+          JQ_ROOT='reverse'
+          if [ -n "$PREV_TAG" ]; then
+            ENDPOINT="repos/$GITHUB_REPOSITORY/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
+            JQ_ROOT='.commits'
+          fi
+
+          NOTES=$(gh api "$ENDPOINT" --jq "$JQ_ROOT"'
+            | map(select((.parents | length) <= 1))
+            | map({
+                msg: (.commit.message | split("\n")[0]),
+                sha: .sha[0:7],
+                user: (.author.login // .commit.author.name)
+              })
+            | map(select(.msg | test("^(chore|ci)(\\([^)]*\\))?!?:") | not))
+            | map(
+                if (.msg | test("\\(#[0-9]+\\)$")) then
+                  "- \(.msg | sub("\\s*\\(#(?<pr>[0-9]+)\\)$"; "")) @\(.user) (#\(.msg | capture("\\(#(?<pr>[0-9]+)\\)$").pr))"
+                else
+                  "- \(.msg) @\(.user) (\(.sha))"
+                end
+              ) | join("\n")')
+
+          {
+            echo "## Changes"
+            echo ""
+            echo "${NOTES:-- Initial release}"
+            [ -n "$PREV_TAG" ] && printf "\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n" "$GITHUB_REPOSITORY" "$PREV_TAG" "$GITHUB_REF_NAME"
+          } > release-notes.md
+
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --notes-file release-notes.md \
+            --title "$GITHUB_REF_NAME"
