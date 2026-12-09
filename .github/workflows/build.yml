@@ -143,10 +143,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PREV_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          PREV_TAG=""
+          if LATEST_JSON=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" 2>/dev/null); then
+            PREV_TAG=$(printf '%s' "$LATEST_JSON" | jq -r '.tag_name // empty')
+          fi
           ENDPOINT="repos/$GITHUB_REPOSITORY/commits?sha=$GITHUB_REF_NAME&per_page=100"
           JQ_ROOT='reverse'
-          if [ -n "$PREV_TAG" ]; then
+          if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$GITHUB_REF_NAME" ]; then
             ENDPOINT="repos/$GITHUB_REPOSITORY/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
             JQ_ROOT='.commits'
           fi
