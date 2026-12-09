@@ -33,7 +33,7 @@ import java.util.zip.ZipFile;
  * {@code JavaCodeReader} / {@code ClassNode} reloads.
  */
 public final class JvmBytecodeOffsetScanner {
-    public static final int DEFAULT_MAX_SAMPLED_OFFSETS = 128;
+    public static final int DEFAULT_MAX_SAMPLED_OFFSETS = 512;
 
     private static final int CLASS_MAGIC = 0xCAFEBABE;
     private static final int OPCODE_TABLESWITCH = 0xAA;
@@ -56,19 +56,35 @@ public final class JvmBytecodeOffsetScanner {
                                                    JavaClass cls,
                                                    MethodNode mthNode,
                                                    int maxSampledOffsets) {
-        return scanMethodInternal(session, cls, mthNode, Math.max(0, maxSampledOffsets), -1);
+        return scanForMetadata(session, cls, mthNode, 0, maxSampledOffsets);
+    }
+
+    public static MethodOffsetScan scanForMetadata(JadxSessionContext session,
+                                                   JavaClass cls,
+                                                   MethodNode mthNode,
+                                                   int offsetsStartIndex,
+                                                   int maxSampledOffsets) {
+        return scanMethodInternal(
+                session,
+                cls,
+                mthNode,
+                Math.max(0, offsetsStartIndex),
+                Math.max(0, maxSampledOffsets),
+                -1
+        );
     }
 
     public static MethodOffsetScan probeTargetOffset(JadxSessionContext session,
                                                      JavaClass cls,
                                                      MethodNode mthNode,
                                                      int targetOffset) {
-        return scanMethodInternal(session, cls, mthNode, 0, targetOffset);
+        return scanMethodInternal(session, cls, mthNode, 0, 0, targetOffset);
     }
 
     private static MethodOffsetScan scanMethodInternal(JadxSessionContext session,
                                                        JavaClass cls,
                                                        MethodNode mthNode,
+                                                       int offsetsStartIndex,
                                                        int maxSampledOffsets,
                                                        int probeTargetOffset) {
         if (mthNode == null || mthNode.isNoCode()) {
@@ -81,7 +97,12 @@ public final class JvmBytecodeOffsetScanner {
         ICodeReader reader = mthNode.getCodeReader();
 
         if (!poisoned && !insnsUnloaded && reader != null) {
-            MethodOffsetScan readerScan = scanViaCodeReader(reader, maxSampledOffsets, probeTargetOffset);
+            MethodOffsetScan readerScan = scanViaCodeReader(
+                    reader,
+                    offsetsStartIndex,
+                    maxSampledOffsets,
+                    probeTargetOffset
+            );
             if (readerScan != null && readerScan.hasInstructionOffsets()) {
                 return readerScan;
             }
@@ -101,6 +122,7 @@ public final class JvmBytecodeOffsetScanner {
                     rawMethodName,
                     jvmDescriptor,
                     hintCodeOffset,
+                    offsetsStartIndex,
                     maxSampledOffsets,
                     probeTargetOffset
             );
@@ -111,7 +133,12 @@ public final class JvmBytecodeOffsetScanner {
 
         if (reader != null) {
             if (!isBytecodeDecodePoison(session, cls, ownerNode)) {
-                MethodOffsetScan dexReaderScan = scanViaCodeReader(reader, maxSampledOffsets, probeTargetOffset);
+                MethodOffsetScan dexReaderScan = scanViaCodeReader(
+                        reader,
+                        offsetsStartIndex,
+                        maxSampledOffsets,
+                        probeTargetOffset
+                );
                 if (dexReaderScan != null) {
                     return dexReaderScan;
                 }
@@ -133,6 +160,24 @@ public final class JvmBytecodeOffsetScanner {
                                                      String rawMethodName,
                                                      String jvmDescriptor,
                                                      int hintCodeOffset,
+                                                     int maxSampledOffsets,
+                                                     int probeTargetOffset) {
+        return scanRawClassBytes(
+                classBytes,
+                rawMethodName,
+                jvmDescriptor,
+                hintCodeOffset,
+                0,
+                maxSampledOffsets,
+                probeTargetOffset
+        );
+    }
+
+    public static MethodOffsetScan scanRawClassBytes(byte[] classBytes,
+                                                     String rawMethodName,
+                                                     String jvmDescriptor,
+                                                     int hintCodeOffset,
+                                                     int offsetsStartIndex,
                                                      int maxSampledOffsets,
                                                      int probeTargetOffset) {
         if (!isValidClassHeader(classBytes)) {
@@ -276,6 +321,7 @@ public final class JvmBytecodeOffsetScanner {
                             classBytes,
                             attrBodyStart,
                             attrLen,
+                            offsetsStartIndex,
                             maxSampledOffsets,
                             probeTargetOffset
                     );
@@ -295,6 +341,7 @@ public final class JvmBytecodeOffsetScanner {
                         classBytes,
                         hintCodeOffset,
                         attrLen,
+                        offsetsStartIndex,
                         maxSampledOffsets,
                         probeTargetOffset
                 );
@@ -312,6 +359,15 @@ public final class JvmBytecodeOffsetScanner {
                                                          long attrLen,
                                                          int maxSampledOffsets,
                                                          int probeTargetOffset) {
+        return scanCodeAttributeBody(bytes, codeAttrBodyStart, attrLen, 0, maxSampledOffsets, probeTargetOffset);
+    }
+
+    public static MethodOffsetScan scanCodeAttributeBody(byte[] bytes,
+                                                         int codeAttrBodyStart,
+                                                         long attrLen,
+                                                         int offsetsStartIndex,
+                                                         int maxSampledOffsets,
+                                                         int probeTargetOffset) {
         if (bytes == null || codeAttrBodyStart < 0 || attrLen < 8 || codeAttrBodyStart + attrLen > bytes.length) {
             return null;
         }
@@ -321,7 +377,7 @@ public final class JvmBytecodeOffsetScanner {
             return null;
         }
         int codeLen = (int) rawCodeLen;
-        return scanJvmInstructionBytes(bytes, codeStart, codeLen, maxSampledOffsets, probeTargetOffset);
+        return scanJvmInstructionBytes(bytes, codeStart, codeLen, offsetsStartIndex, maxSampledOffsets, probeTargetOffset);
     }
 
     /**
@@ -333,11 +389,21 @@ public final class JvmBytecodeOffsetScanner {
                                                            int codeLen,
                                                            int maxSampledOffsets,
                                                            int probeTargetOffset) {
+        return scanJvmInstructionBytes(bytes, codeStart, codeLen, 0, maxSampledOffsets, probeTargetOffset);
+    }
+
+    public static MethodOffsetScan scanJvmInstructionBytes(byte[] bytes,
+                                                           int codeStart,
+                                                           int codeLen,
+                                                           int offsetsStartIndex,
+                                                           int maxSampledOffsets,
+                                                           int probeTargetOffset) {
         if (bytes == null || codeStart < 0 || codeLen <= 0 || (long) codeStart + (long) codeLen > bytes.length) {
             return null;
         }
+        int startIdx = Math.max(0, offsetsStartIndex);
         int cap = Math.max(0, maxSampledOffsets);
-        List<Integer> sampled = cap > 0 ? new ArrayList<>(Math.min(cap, 32)) : List.of();
+        List<Integer> sampled = cap > 0 ? new ArrayList<>(Math.min(cap, 64)) : List.of();
         int insnCount = 0;
         int maxOffset = -1;
         boolean exactMatch = false;
@@ -351,9 +417,10 @@ public final class JvmBytecodeOffsetScanner {
                 // Malformed or truncated instruction stream: keep code_units_count for bounds checks, omit corrupt offsets.
                 return new MethodOffsetScan(codeLen, 0, -1, List.of(), false, false, -1, true);
             }
+            int currentIdx = insnCount;
             insnCount++;
             maxOffset = pc;
-            if (cap > 0 && sampled.size() < cap) {
+            if (cap > 0 && currentIdx >= startIdx && sampled.size() < cap) {
                 sampled.add(pc);
             }
             if (probeTargetOffset >= 0) {
@@ -376,12 +443,13 @@ public final class JvmBytecodeOffsetScanner {
             return new MethodOffsetScan(codeLen, 0, -1, List.of(), false, false, -1, true);
         }
         List<Integer> immutableSampled = sampled.isEmpty() ? List.of() : Collections.unmodifiableList(sampled);
+        boolean hasMoreAfterSlice = Math.min(startIdx, insnCount) + immutableSampled.size() < insnCount;
         return new MethodOffsetScan(
                 codeLen,
                 insnCount,
                 maxOffset,
                 immutableSampled,
-                insnCount > immutableSampled.size(),
+                hasMoreAfterSlice,
                 exactMatch,
                 nearestOffset,
                 true
@@ -452,11 +520,13 @@ public final class JvmBytecodeOffsetScanner {
     }
 
     private static MethodOffsetScan scanViaCodeReader(ICodeReader reader,
+                                                      int offsetsStartIndex,
                                                       int maxSampledOffsets,
                                                       int probeTargetOffset) {
         int unitsCount = safeUnitsCount(reader);
+        int startIdx = Math.max(0, offsetsStartIndex);
         int cap = Math.max(0, maxSampledOffsets);
-        List<Integer> sampled = cap > 0 ? new ArrayList<>(Math.min(cap, 32)) : List.of();
+        List<Integer> sampled = cap > 0 ? new ArrayList<>(Math.min(cap, 64)) : List.of();
         int[] stats = {0, -1, 0, -1, Integer.MAX_VALUE};
         try {
             reader.copy().visitInstructions(insn -> {
@@ -467,11 +537,12 @@ public final class JvmBytecodeOffsetScanner {
                 if (off < 0) {
                     return;
                 }
+                int currentIdx = stats[0];
                 stats[0]++;
                 if (off > stats[1]) {
                     stats[1] = off;
                 }
-                if (cap > 0 && sampled.size() < cap) {
+                if (cap > 0 && currentIdx >= startIdx && sampled.size() < cap) {
                     sampled.add(off);
                 }
                 if (probeTargetOffset >= 0) {
@@ -489,12 +560,13 @@ public final class JvmBytecodeOffsetScanner {
                 }
             });
             List<Integer> immutableSampled = sampled.isEmpty() ? List.of() : Collections.unmodifiableList(sampled);
+            boolean hasMoreAfterSlice = Math.min(startIdx, stats[0]) + immutableSampled.size() < stats[0];
             return new MethodOffsetScan(
                     unitsCount,
                     stats[0],
                     stats[1],
                     immutableSampled,
-                    stats[0] > immutableSampled.size(),
+                    hasMoreAfterSlice,
                     stats[2] == 1,
                     stats[3],
                     false

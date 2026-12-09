@@ -36,10 +36,14 @@ import java.util.Set;
  * for a whole class or a single selected method, with accurate dialect reporting and pagination.
  */
 public final class GetClassSmaliTool implements McpTool {
+    private static final int MAX_INSN_OFFSETS_LIMIT = 10_000;
+    private static final int MAX_INSN_OFFSETS_CURSOR = 500_000;
     private static final Set<String> ALLOWED_ARGS = Set.of(
             "class_name",
             "method_name",
             "method_short_id",
+            "insn_offsets_offset",
+            "max_insn_offsets",
             "start_line",
             "max_lines",
             "max_chars",
@@ -68,6 +72,18 @@ public final class GetClassSmaliTool implements McpTool {
         props.put("class_name", JsonSchemas.nonEmptyString("Target class name (dot, slash, raw, or alias form)."));
         props.put("method_name", JsonSchemas.string("Optional method name to extract only one method's assembly block."));
         props.put("method_short_id", JsonSchemas.string("Optional exact JADX method short ID to disambiguate overloaded methods."));
+        props.put("insn_offsets_offset", JsonSchemas.integer(
+                0,
+                MAX_INSN_OFFSETS_CURSOR,
+                0,
+                "Zero-based pagination cursor into 'insn_offsets' when inspecting a single method."
+        ));
+        props.put("max_insn_offsets", JsonSchemas.integer(
+                1,
+                MAX_INSN_OFFSETS_LIMIT,
+                JvmBytecodeOffsetScanner.DEFAULT_MAX_SAMPLED_OFFSETS,
+                "Maximum bytecode instruction offsets returned in 'insn_offsets' per method call."
+        ));
         SourcePagingSupport.addSchemaProperties(props);
         props.put(ConditionalReadSupport.ARGUMENT, ConditionalReadSupport.schemaProperty());
         return JsonSchemas.object(props, List.of("class_name"));
@@ -79,6 +95,14 @@ public final class GetClassSmaliTool implements McpTool {
         String className = ToolArguments.requiredString(arguments, "class_name");
         String methodName = ToolArguments.optionalString(arguments, "method_name");
         String methodShortId = ToolArguments.optionalString(arguments, "method_short_id");
+        int insnOffsetsOffset = ToolArguments.integer(arguments, "insn_offsets_offset", 0, 0, MAX_INSN_OFFSETS_CURSOR);
+        int maxInsnOffsets = ToolArguments.integer(
+                arguments,
+                "max_insn_offsets",
+                JvmBytecodeOffsetScanner.DEFAULT_MAX_SAMPLED_OFFSETS,
+                1,
+                MAX_INSN_OFFSETS_LIMIT
+        );
         PageRequest pageRequest = SourcePagingSupport.parse(arguments);
         String ifSha256 = ConditionalReadSupport.parse(arguments);
 
@@ -168,7 +192,13 @@ public final class GetClassSmaliTool implements McpTool {
             structured.addProperty("method_short_id", matchedShortId);
             structured.addProperty("method_name", matchedDisplayMethod);
             structured.addProperty("raw_method_name", matchedRawMethod);
-            populateMethodOffsetMetadata(structured, cls, targetMethod.getMethodNode());
+            populateMethodOffsetMetadata(
+                    structured,
+                    cls,
+                    targetMethod.getMethodNode(),
+                    insnOffsetsOffset,
+                    maxInsnOffsets
+            );
         } else {
             structured.add("method_short_id", JsonNull.INSTANCE);
             structured.add("method_name", JsonNull.INSTANCE);
@@ -218,12 +248,17 @@ public final class GetClassSmaliTool implements McpTool {
         return "dalvik_smali";
     }
 
-    private void populateMethodOffsetMetadata(JsonObject structured, JavaClass cls, MethodNode mthNode) {
+    private void populateMethodOffsetMetadata(JsonObject structured,
+                                              JavaClass cls,
+                                              MethodNode mthNode,
+                                              int insnOffsetsOffset,
+                                              int maxInsnOffsets) {
         MethodOffsetScan scan = JvmBytecodeOffsetScanner.scanForMetadata(
                 session,
                 cls,
                 mthNode,
-                JvmBytecodeOffsetScanner.DEFAULT_MAX_SAMPLED_OFFSETS
+                insnOffsetsOffset,
+                maxInsnOffsets
         );
         if (scan == null) {
             structured.add("max_insn_offset", JsonNull.INSTANCE);
@@ -233,14 +268,28 @@ public final class GetClassSmaliTool implements McpTool {
             structured.addProperty("code_units_count", scan.codeUnitsCount());
         }
         if (scan.hasInstructionOffsets()) {
-            structured.addProperty("insn_count", scan.insnCount());
+            int totalInsns = scan.insnCount();
+            List<Integer> sampled = scan.sampledOffsets();
+            int nextCursor = Math.min(insnOffsetsOffset, totalInsns) + sampled.size();
+            boolean hasMore = nextCursor < totalInsns;
+
+            structured.addProperty("insn_count", totalInsns);
             structured.addProperty("max_insn_offset", scan.maxInsnOffset());
+            structured.addProperty("insn_offsets_offset", insnOffsetsOffset);
+            structured.addProperty("max_insn_offsets", maxInsnOffsets);
+            structured.addProperty("returned_insn_offsets", sampled.size());
             JsonArray arr = new JsonArray();
-            for (Integer off : scan.sampledOffsets()) {
+            for (Integer off : sampled) {
                 arr.add(off);
             }
             structured.add("insn_offsets", arr);
-            structured.addProperty("insn_offsets_truncated", scan.offsetsTruncated());
+            structured.addProperty("has_more_insn_offsets", hasMore);
+            structured.addProperty("insn_offsets_truncated", hasMore);
+            if (hasMore) {
+                structured.addProperty("next_insn_offsets_offset", nextCursor);
+            } else {
+                structured.add("next_insn_offsets_offset", JsonNull.INSTANCE);
+            }
         } else {
             structured.add("max_insn_offset", JsonNull.INSTANCE);
         }

@@ -146,7 +146,7 @@ public final class GetMethodCfgTool implements McpTool {
                 "cfg",
                 "CFG IR stage: 'raw' (pre-SSA basic blocks), 'cfg' (SSA + type-inferred basic blocks and switch tables), or 'region' (includes structured region hierarchy)."
         ));
-        props.put("include_dot", JsonSchemas.bool(false, "Include compact Graphviz DOT graph representation in 'dot'."));
+        props.put("include_dot", JsonSchemas.bool(true, "Include compact Graphviz DOT graph representation in 'dot'."));
         props.put("include_instructions", JsonSchemas.bool(true, "Include bounded instruction summaries inside each basic block."));
         props.put("max_insns_per_block", JsonSchemas.integer(1, 200, 25, "Maximum instructions returned per basic block."));
         props.put("blocks_offset", JsonSchemas.integer(0, 100_000, 0, "Zero-based pagination offset into the basic blocks list."));
@@ -162,7 +162,7 @@ public final class GetMethodCfgTool implements McpTool {
         String methodName = ToolArguments.optionalString(arguments, "method_name");
         String methodShortId = ToolArguments.optionalString(arguments, "method_short_id");
         String mode = ToolArguments.enumString(arguments, "mode", "cfg", MODES);
-        boolean includeDot = ToolArguments.bool(arguments, "include_dot", false);
+        boolean includeDot = ToolArguments.bool(arguments, "include_dot", true);
         boolean includeInstructions = ToolArguments.bool(arguments, "include_instructions", true);
         int maxInsnsPerBlock = ToolArguments.integer(arguments, "max_insns_per_block", 25, 1, 200);
         int blocksOffset = ToolArguments.integer(arguments, "blocks_offset", 0, 0, 100_000);
@@ -563,7 +563,7 @@ public final class GetMethodCfgTool implements McpTool {
             loopsArr.add(loopObj);
         }
 
-        CharBudget budget = new CharBudget(maxChars);
+        CharBudget budget = new CharBudget(maxChars, includeDot, includeInstructions);
         int totalBlocks = allBlocks.size();
         int sliceEnd = Math.min(totalBlocks, blocksOffset + maxBlocks);
 
@@ -576,7 +576,7 @@ public final class GetMethodCfgTool implements McpTool {
         for (int idx = blocksOffset; idx < sliceEnd; idx++) {
             BlockNode block = allBlocks.get(idx);
             ToolCancellation.checkCancelled();
-            if (blocksArr.size() > 0 && budget.exhaustedForBlocks(includeDot)) {
+            if (blocksArr.size() > 0 && budget.exhaustedForBlocks()) {
                 charsTruncated = true;
                 break;
             }
@@ -596,6 +596,23 @@ public final class GetMethodCfgTool implements McpTool {
         }
         if (budget.wasTruncated()) {
             charsTruncated = true;
+        }
+
+        DotRender dotRender = null;
+        if (includeDot) {
+            dotRender = buildJadxDot(
+                    cls,
+                    mthNode.getMethodInfo(),
+                    allBlocks,
+                    enterBlock,
+                    handlerBlocks,
+                    switchByBlock,
+                    budget.remainingForDot()
+            );
+            budget.recordDotChars(dotRender.dot().length(), dotRender.truncated());
+            if (dotRender.truncated()) {
+                charsTruncated = true;
+            }
         }
 
         boolean hasMoreBlocks = actualSliceEnd < totalBlocks;
@@ -623,6 +640,8 @@ public final class GetMethodCfgTool implements McpTool {
         structured.addProperty("max_blocks", maxBlocks);
         structured.addProperty("returned_blocks", blocksArr.size());
         structured.addProperty("has_more_blocks", hasMoreBlocks);
+        structured.addProperty("max_chars", maxChars);
+        structured.addProperty("emitted_chars", budget.totalEmittedChars());
         structured.addProperty("truncated", hasMoreBlocks || charsTruncated);
         structured.addProperty("chars_truncated", charsTruncated);
         if (hasMoreBlocks) {
@@ -648,8 +667,7 @@ public final class GetMethodCfgTool implements McpTool {
             }
         }
 
-        if (includeDot) {
-            DotRender dotRender = buildJadxDot(cls, mthNode.getMethodInfo(), allBlocks, enterBlock, handlerBlocks, switchByBlock, budget.remainingWithMin(1024));
+        if (dotRender != null) {
             structured.addProperty("dot", dotRender.dot());
             structured.addProperty("dot_truncated", dotRender.truncated());
         }
@@ -760,7 +778,7 @@ public final class GetMethodCfgTool implements McpTool {
             boolean insnsTruncated = insns.size() > cap;
             for (int i = 0; i < cap; i++) {
                 String line = formatInsnSummary(insns.get(i));
-                if (!budget.tryConsume(line.length() + 4)) {
+                if (!budget.tryConsumeBlockChars(line.length())) {
                     insnsTruncated = true;
                     break;
                 }
@@ -972,7 +990,7 @@ public final class GetMethodCfgTool implements McpTool {
             );
         }
 
-        CharBudget budget = new CharBudget(maxChars);
+        CharBudget budget = new CharBudget(maxChars, includeDot, includeInstructions);
         List<RawBlock> allBlocks = raw.blocks();
         int totalBlocks = allBlocks.size();
         int sliceEnd = Math.min(totalBlocks, blocksOffset + maxBlocks);
@@ -983,7 +1001,7 @@ public final class GetMethodCfgTool implements McpTool {
 
         for (int idx = blocksOffset; idx < sliceEnd; idx++) {
             RawBlock rb = allBlocks.get(idx);
-            if (blocksArr.size() > 0 && budget.exhaustedForBlocks(includeDot)) {
+            if (blocksArr.size() > 0 && budget.exhaustedForBlocks()) {
                 charsTruncated = true;
                 break;
             }
@@ -1022,7 +1040,7 @@ public final class GetMethodCfgTool implements McpTool {
                 boolean insnsTrunc = rawInsns.size() > cap;
                 for (int i = 0; i < cap; i++) {
                     String line = rawInsns.get(i);
-                    if (!budget.tryConsume(line.length() + 4)) {
+                    if (!budget.tryConsumeBlockChars(line.length())) {
                         insnsTrunc = true;
                         break;
                     }
@@ -1085,6 +1103,15 @@ public final class GetMethodCfgTool implements McpTool {
             excArr.add(ehObj);
         }
 
+        DotRender dotRender = null;
+        if (includeDot) {
+            dotRender = buildRawDot(cls, mthNode.getMethodInfo(), raw, budget.remainingForDot());
+            budget.recordDotChars(dotRender.dot().length(), dotRender.truncated());
+            if (dotRender.truncated()) {
+                charsTruncated = true;
+            }
+        }
+
         boolean hasMoreBlocks = actualSliceEnd < totalBlocks;
         structured.addProperty("status", "ok");
         structured.addProperty("cfg_source", "raw_jvm_bytecode_fallback");
@@ -1110,6 +1137,8 @@ public final class GetMethodCfgTool implements McpTool {
         structured.addProperty("max_blocks", maxBlocks);
         structured.addProperty("returned_blocks", blocksArr.size());
         structured.addProperty("has_more_blocks", hasMoreBlocks);
+        structured.addProperty("max_chars", maxChars);
+        structured.addProperty("emitted_chars", budget.totalEmittedChars());
         structured.addProperty("truncated", hasMoreBlocks || charsTruncated);
         structured.addProperty("chars_truncated", charsTruncated);
         if (hasMoreBlocks) {
@@ -1122,8 +1151,7 @@ public final class GetMethodCfgTool implements McpTool {
         structured.add("loops", new JsonArray());
         structured.add("exception_handlers", excArr);
 
-        if (includeDot) {
-            DotRender dotRender = buildRawDot(cls, mthNode.getMethodInfo(), raw, budget.remainingWithMin(1024));
+        if (dotRender != null) {
             structured.addProperty("dot", dotRender.dot());
             structured.addProperty("dot_truncated", dotRender.truncated());
         }
@@ -1257,9 +1285,20 @@ public final class GetMethodCfgTool implements McpTool {
                                           Set<BlockNode> handlerBlocks,
                                           Map<BlockNode, JsonObject> switchByBlock,
                                           int charCap) {
+        if (charCap <= 0) {
+            return new DotRender("", true);
+        }
+        String fullHeader = "digraph \"" + escapeDot(cls.getFullName() + "#" + info.getShortId()) + "\" {\n"
+                + "  rankdir=TB;\n  node [shape=box, fontname=\"monospace\"];\n";
+        if (fullHeader.length() + 1 > charCap) {
+            String minimal = "digraph G {\n}";
+            return minimal.length() <= charCap
+                    ? new DotRender(minimal, true)
+                    : new DotRender(minimal.substring(0, charCap), true);
+        }
+
         StringBuilder sb = new StringBuilder(Math.min(charCap, 16_384));
-        sb.append("digraph \"").append(escapeDot(cls.getFullName() + "#" + info.getShortId())).append("\" {\n");
-        sb.append("  rankdir=TB;\n  node [shape=box, fontname=\"monospace\"];\n");
+        sb.append(fullHeader);
         boolean truncated = false;
 
         for (BlockNode b : blocks) {
@@ -1269,7 +1308,7 @@ public final class GetMethodCfgTool implements McpTool {
             String offStr = b.getStartOffset() >= 0 ? String.format("0x%04x", b.getStartOffset()) : "-";
             String line = String.format("  %s [label=\"%s (%s, %d insns, %s)\"];\n",
                     id, id, offStr, b.getInstructions().size(), escapeDot(term));
-            if (sb.length() + line.length() + 64 > charCap) {
+            if (sb.length() + line.length() + 1 > charCap) {
                 truncated = true;
                 break;
             }
@@ -1344,9 +1383,20 @@ public final class GetMethodCfgTool implements McpTool {
     }
 
     private static DotRender buildRawDot(JavaClass cls, MethodInfo info, RawCfgResult raw, int charCap) {
+        if (charCap <= 0) {
+            return new DotRender("", true);
+        }
+        String fullHeader = "digraph \"" + escapeDot(cls.getFullName() + "#" + info.getShortId()) + "\" {\n"
+                + "  rankdir=TB;\n  node [shape=box, fontname=\"monospace\"];\n";
+        if (fullHeader.length() + 1 > charCap) {
+            String minimal = "digraph G {\n}";
+            return minimal.length() <= charCap
+                    ? new DotRender(minimal, true)
+                    : new DotRender(minimal.substring(0, charCap), true);
+        }
+
         StringBuilder sb = new StringBuilder(Math.min(charCap, 16_384));
-        sb.append("digraph \"").append(escapeDot(cls.getFullName() + "#" + info.getShortId())).append("\" {\n");
-        sb.append("  rankdir=TB;\n  node [shape=box, fontname=\"monospace\"];\n");
+        sb.append(fullHeader);
         boolean truncated = false;
 
         Set<String> excTargets = new LinkedHashSet<>();
@@ -1357,7 +1407,7 @@ public final class GetMethodCfgTool implements McpTool {
         for (RawBlock b : raw.blocks()) {
             String line = String.format("  %s [label=\"%s (0x%04x..0x%04x, %d insns, %s)\"];\n",
                     b.blockId(), b.blockId(), b.startOffset(), b.endOffset(), b.insnCount(), escapeDot(b.terminator()));
-            if (sb.length() + line.length() + 64 > charCap) {
+            if (sb.length() + line.length() + 1 > charCap) {
                 truncated = true;
                 break;
             }
@@ -1413,7 +1463,8 @@ public final class GetMethodCfgTool implements McpTool {
             edge.append(']');
         }
         edge.append(";\n");
-        if (sb.length() + edge.length() + 4 > charCap) {
+        // Reserve 1 character for the closing '}' brace of the digraph.
+        if (sb.length() + edge.length() + 1 > charCap) {
             return false;
         }
         sb.append(edge);
@@ -1621,8 +1672,12 @@ public final class GetMethodCfgTool implements McpTool {
         structured.add("loops", new JsonArray());
         structured.add("exception_handlers", new JsonArray());
         if (includeDot) {
-            structured.addProperty("dot", "digraph empty {}");
+            String emptyDot = "digraph empty {}";
+            structured.addProperty("dot", emptyDot);
             structured.addProperty("dot_truncated", false);
+            structured.addProperty("emitted_chars", emptyDot.length());
+        } else {
+            structured.addProperty("emitted_chars", 0);
         }
     }
 
@@ -1677,29 +1732,49 @@ public final class GetMethodCfgTool implements McpTool {
 
     private static final class CharBudget {
         private final int maxChars;
-        private int usedChars;
+        private final int blockCap;
+        private int blockCharsUsed;
+        private int dotCharsUsed;
         private boolean truncated;
 
-        CharBudget(int maxChars) {
+        CharBudget(int maxChars, boolean includeDot, boolean includeInstructions) {
             this.maxChars = maxChars;
+            if (!includeInstructions) {
+                this.blockCap = 0;
+            } else if (!includeDot) {
+                this.blockCap = maxChars;
+            } else {
+                int dotReserve = Math.min(8192, Math.max(256, maxChars / 3));
+                this.blockCap = Math.max(0, maxChars - dotReserve);
+            }
         }
 
-        boolean tryConsume(int chars) {
-            if (usedChars + chars > maxChars) {
+        boolean tryConsumeBlockChars(int chars) {
+            if (blockCharsUsed + chars > blockCap) {
                 truncated = true;
                 return false;
             }
-            usedChars += chars;
+            blockCharsUsed += chars;
             return true;
         }
 
-        boolean exhaustedForBlocks(boolean reserveForDot) {
-            int reserve = reserveForDot ? Math.min(8192, maxChars / 4) : 0;
-            return usedChars >= Math.max(512, maxChars - reserve);
+        boolean exhaustedForBlocks() {
+            return blockCharsUsed >= blockCap;
         }
 
-        int remainingWithMin(int floor) {
-            return Math.max(floor, maxChars - usedChars);
+        int remainingForDot() {
+            return Math.max(0, maxChars - blockCharsUsed);
+        }
+
+        void recordDotChars(int chars, boolean dotTruncated) {
+            this.dotCharsUsed = Math.max(0, chars);
+            if (dotTruncated) {
+                this.truncated = true;
+            }
+        }
+
+        int totalEmittedChars() {
+            return blockCharsUsed + dotCharsUsed;
         }
 
         boolean wasTruncated() {
