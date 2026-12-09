@@ -109,6 +109,30 @@ public final class ToolArguments {
         return integer(arguments, name, minimum, minimum, maximum);
     }
 
+    public static Long optionalLong(JsonObject arguments,
+                                    String name,
+                                    long minimum,
+                                    long maximum) {
+        JsonElement element = arguments.get(name);
+        if (element == null || element instanceof JsonNull) {
+            return null;
+        }
+        if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) {
+            throw new IllegalArgumentException(name + " must be an integer");
+        }
+        try {
+            long value = new BigDecimal(element.getAsString()).longValueExact();
+            if (value < minimum || value > maximum) {
+                throw new IllegalArgumentException(
+                        name + " must be between " + minimum + " and " + maximum
+                );
+            }
+            return value;
+        } catch (ArithmeticException | NumberFormatException ex) {
+            throw new IllegalArgumentException(name + " must be an integer", ex);
+        }
+    }
+
     public static boolean bool(JsonObject arguments, String name, boolean defaultValue) {
         JsonElement element = arguments.get(name);
         if (element == null || element instanceof JsonNull) {

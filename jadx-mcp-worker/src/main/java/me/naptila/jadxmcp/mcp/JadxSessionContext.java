@@ -12,6 +12,7 @@ import jadx.api.data.IJavaCodeRef;
 import jadx.api.data.IJavaNodeRef;
 import jadx.api.data.impl.JadxCodeData;
 import jadx.core.dex.attributes.AType;
+import jadx.core.dex.visitors.IDexTreeVisitor;
 import jadx.gui.settings.data.ProjectData;
 import me.naptila.jadxmcp.mcp.internal.AtomicFileInstaller;
 import me.naptila.jadxmcp.mcp.internal.BoundedLruCodeCache;
@@ -34,6 +35,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Owns the loaded {@link JadxDecompiler}, {@link JadxCodeData}, and {@code .jadx} project state for one Worker.
@@ -42,6 +44,8 @@ public final class JadxSessionContext implements AutoCloseable {
     private final AtomicBoolean open = new AtomicBoolean();
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final Map<String, PoisonClassRecord> poisonClasses = new ConcurrentHashMap<>();
+    private final Map<String, List<IDexTreeVisitor>> cachedMethodCfgPasses = new ConcurrentHashMap<>();
+    private final Object resourceIndexLock = new Object();
 
     private volatile Path sessionInputPath;
     private volatile Path sessionDataDir;
@@ -53,6 +57,7 @@ public final class JadxSessionContext implements AutoCloseable {
     private volatile BoundedLruCodeCache codeCache;
     private volatile JadxArgs jadxArgs;
     private volatile JadxDecompiler decompiler;
+    private volatile Object cachedResourceIndex;
 
     public void load(Path inputPath, Path dataDir, OpenOptions options) throws IOException {
         Objects.requireNonNull(inputPath, "inputPath");
@@ -135,6 +140,8 @@ public final class JadxSessionContext implements AutoCloseable {
         this.jadxArgs = args;
         this.decompiler = instance;
         this.poisonClasses.clear();
+        this.cachedMethodCfgPasses.clear();
+        this.cachedResourceIndex = null;
         this.dirty.set(false);
         this.open.set(true);
     }
@@ -207,6 +214,34 @@ public final class JadxSessionContext implements AutoCloseable {
 
     public Map<String, PoisonClassRecord> poisonClasses() {
         return Map.copyOf(poisonClasses);
+    }
+
+    @SuppressWarnings("unchecked")
+    public <T> T getOrBuildResourceIndex(Supplier<T> builder) {
+        Object existing = cachedResourceIndex;
+        if (existing != null) {
+            return (T) existing;
+        }
+        synchronized (resourceIndexLock) {
+            existing = cachedResourceIndex;
+            if (existing != null) {
+                return (T) existing;
+            }
+            T built = Objects.requireNonNull(builder.get(), "resourceIndex");
+            cachedResourceIndex = built;
+            return built;
+        }
+    }
+
+    public List<IDexTreeVisitor> getOrInitMethodCfgPasses(String modeKey,
+                                                          Supplier<List<IDexTreeVisitor>> factory) {
+        return cachedMethodCfgPasses.computeIfAbsent(modeKey, ignored -> List.copyOf(factory.get()));
+    }
+
+    public Map<Integer, String> androidResourceNames() {
+        JadxDecompiler current = requireDecompiler();
+        Map<Integer, String> map = current.getRoot().getConstValues().getResourcesNames();
+        return map != null ? map : Map.of();
     }
 
     public Set<Path> protectedInputPaths() {
@@ -479,6 +514,8 @@ public final class JadxSessionContext implements AutoCloseable {
     @Override
     public void close() {
         open.set(false);
+        cachedResourceIndex = null;
+        cachedMethodCfgPasses.clear();
         JadxDecompiler current = decompiler;
         decompiler = null;
         if (current != null) {

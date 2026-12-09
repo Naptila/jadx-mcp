@@ -83,6 +83,28 @@ public final class JsonSchemas {
         return integer(minimum, maximum, null, description);
     }
 
+    public static JsonObject optionalLong(long minimum, long maximum, String description) {
+        JsonObject prop = new JsonObject();
+        prop.addProperty("type", "integer");
+        prop.addProperty("minimum", minimum);
+        prop.addProperty("maximum", maximum);
+        String rangeSuffix = " [range: " + minimum + ".." + maximum + "]";
+        prop.addProperty("description", appendOnce(description, "[range:", rangeSuffix));
+        return prop;
+    }
+
+    public static JsonObject stringArray(int maxItems, String description) {
+        JsonObject prop = new JsonObject();
+        prop.addProperty("type", "array");
+        JsonObject itemSchema = new JsonObject();
+        itemSchema.addProperty("type", "string");
+        itemSchema.addProperty("minLength", 1);
+        prop.add("items", itemSchema);
+        prop.addProperty("maxItems", maxItems);
+        prop.addProperty("description", description);
+        return prop;
+    }
+
     public static JsonObject bool(boolean defaultValue, String description) {
         JsonObject prop = new JsonObject();
         prop.addProperty("type", "boolean");

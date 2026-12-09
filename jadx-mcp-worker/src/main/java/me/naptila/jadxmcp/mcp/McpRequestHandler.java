@@ -173,8 +173,8 @@ public final class McpRequestHandler {
         return switch (toolName) {
             case "workspace_info", "list_packages", "list_classes", "get_class_info",
                     "list_resources" -> 30;
-            case "decompile_class", "decompile_method", "get_class_smali",
-                    "get_manifest", "read_resource", "inspect_archive",
+            case "decompile_class", "decompile_method", "get_method_cfg", "get_class_smali",
+                    "get_manifest", "read_resource", "resolve_resource", "inspect_archive",
                     "search_classes_and_members", "rename_symbol",
                     "comment_node", "export_mappings" -> 90;
             case "get_xrefs", "search_resources" -> 180;

@@ -388,7 +388,7 @@ public final class JvmBytecodeOffsetScanner {
         );
     }
 
-    private static int computeInstructionLength(byte[] bytes, int codeStart, int codeLen, int pc) {
+    public static int computeInstructionLength(byte[] bytes, int codeStart, int codeLen, int pc) {
         int remaining = codeLen - pc;
         if (remaining <= 0) {
             return -1;
@@ -504,7 +504,7 @@ public final class JvmBytecodeOffsetScanner {
         }
     }
 
-    private static byte[] extractJvmClassBytes(JadxSessionContext session, ClassNode clsNode) {
+    public static byte[] extractJvmClassBytes(JadxSessionContext session, ClassNode clsNode) {
         if (clsNode == null) {
             return null;
         }
@@ -608,7 +608,7 @@ public final class JvmBytecodeOffsetScanner {
         return rec != null && "bytecode_decode_oom".equals(rec.failureKind());
     }
 
-    private static PoisonClassRecord findPoisonRecord(JadxSessionContext session, JavaClass cls, ClassNode ownerNode) {
+    public static PoisonClassRecord findPoisonRecord(JadxSessionContext session, JavaClass cls, ClassNode ownerNode) {
         if (session == null) {
             return null;
         }
@@ -638,7 +638,7 @@ public final class JvmBytecodeOffsetScanner {
         return null;
     }
 
-    private static String extractJvmDescriptor(String shortId) {
+    public static String extractJvmDescriptor(String shortId) {
         if (shortId == null) {
             return null;
         }
@@ -654,7 +654,7 @@ public final class JvmBytecodeOffsetScanner {
         }
     }
 
-    private static int safeCodeOffset(ICodeReader reader) {
+    public static int safeCodeOffset(ICodeReader reader) {
         try {
             return reader.getCodeOffset();
         } catch (Throwable ignored) {

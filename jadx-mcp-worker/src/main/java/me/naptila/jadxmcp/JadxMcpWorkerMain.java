@@ -21,6 +21,7 @@ import me.naptila.jadxmcp.mcp.tools.ExportSourcesTool;
 import me.naptila.jadxmcp.mcp.tools.GetClassInfoTool;
 import me.naptila.jadxmcp.mcp.tools.GetClassSmaliTool;
 import me.naptila.jadxmcp.mcp.tools.GetManifestTool;
+import me.naptila.jadxmcp.mcp.tools.GetMethodCfgTool;
 import me.naptila.jadxmcp.mcp.tools.GetXrefsTool;
 import me.naptila.jadxmcp.mcp.tools.InspectArchiveTool;
 import me.naptila.jadxmcp.mcp.tools.ListClassesTool;
@@ -28,6 +29,7 @@ import me.naptila.jadxmcp.mcp.tools.ListPackagesTool;
 import me.naptila.jadxmcp.mcp.tools.ListResourcesTool;
 import me.naptila.jadxmcp.mcp.tools.ReadResourceTool;
 import me.naptila.jadxmcp.mcp.tools.RenameSymbolTool;
+import me.naptila.jadxmcp.mcp.tools.ResolveResourceTool;
 import me.naptila.jadxmcp.mcp.tools.SearchClassesAndMembersTool;
 import me.naptila.jadxmcp.mcp.tools.SearchCodeTool;
 import me.naptila.jadxmcp.mcp.tools.SearchResourcesTool;
@@ -103,11 +105,13 @@ public final class JadxMcpWorkerMain {
                 new GetClassInfoTool(sessionContext),
                 new DecompileClassTool(sessionContext),
                 new DecompileMethodTool(sessionContext),
+                new GetMethodCfgTool(sessionContext),
                 new GetClassSmaliTool(sessionContext),
                 new ExportSourcesTool(sessionContext),
                 new ListResourcesTool(sessionContext),
                 new GetManifestTool(sessionContext),
                 new ReadResourceTool(sessionContext),
+                new ResolveResourceTool(sessionContext),
                 new InspectArchiveTool(sessionContext),
                 new SearchClassesAndMembersTool(sessionContext),
                 new SearchCodeTool(sessionContext),

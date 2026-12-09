@@ -104,6 +104,16 @@ def _render_structured_content(tool_name: str, structured: dict[str, Any]) -> st
             f"{_FALLBACK_HEADING}\n{_compact_json(metadata)}\n\n"
             f"JADX mappings ({mapping_format}):\n```text\n{content}\n```"
         )
+    if tool_name == "get_method_cfg" and isinstance(
+        structured.get("dot"),
+        str,
+    ):
+        metadata = dict(structured)
+        dot_text = metadata.pop("dot")
+        return (
+            f"{_FALLBACK_HEADING}\n{_compact_json(metadata)}\n\n"
+            f"Control-flow graph (DOT):\n```dot\n{dot_text}\n```"
+        )
     return f"{_FALLBACK_HEADING}\n{_compact_json(structured)}"
 
 
